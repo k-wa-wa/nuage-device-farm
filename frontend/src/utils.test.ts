@@ -5,6 +5,9 @@ import {
   formatDeviceHeading,
   formatDeviceOptionLabel,
   normalizeTag,
+  resolveHostInputState,
+  resolveReservationModalTarget,
+  resolveTagInputError,
   splitHostname,
   stripPastedSuffix,
   validateHostLabel,
@@ -105,6 +108,74 @@ describe('normalizeTag / validateTag', () => {
     assert.equal(validateTag('vertfx-pi'), null)
     assert.equal(validateTag('a b'), 'タグに空白やカンマは含められません。')
     assert.equal(validateTag('a,b'), 'タグに空白やカンマは含められません。')
+  })
+})
+
+describe('resolveHostInputState', () => {
+  it('日本語入力の変換中は値とエラーを変更しない', () => {
+    assert.deepEqual(resolveHostInputState('あいう', true, null), {
+      value: 'あいう',
+      error: null,
+    })
+    assert.deepEqual(resolveHostInputState('vertfx-1.local', true, '既存のエラー'), {
+      value: 'vertfx-1.local',
+      error: '既存のエラー',
+    })
+  })
+
+  it('確定時はサフィックス除去と即時検証を行う', () => {
+    assert.deepEqual(resolveHostInputState('vertfx-1.local', false, '既存のエラー'), {
+      value: 'vertfx-1',
+      error: null,
+    })
+    assert.deepEqual(resolveHostInputState('bad_name', false, null), {
+      value: 'bad_name',
+      error: '英小文字・数字・ハイフンで入力してください。',
+    })
+    assert.deepEqual(resolveHostInputState('', false, '既存のエラー'), {
+      value: '',
+      error: null,
+    })
+  })
+})
+
+describe('resolveTagInputError', () => {
+  it('日本語入力の変換中は判定しない', () => {
+    assert.equal(resolveTagInputError('あ い', true, null), null)
+    assert.equal(resolveTagInputError('ok', true, '既存のエラー'), '既存のエラー')
+  })
+
+  it('確定時は空白・カンマを即座に拒み、直したり空欄にしたら消す', () => {
+    assert.equal(resolveTagInputError('a b', false, null), 'タグに空白やカンマは含められません。')
+    assert.equal(resolveTagInputError('a,b', false, null), 'タグに空白やカンマは含められません。')
+    assert.equal(resolveTagInputError('vertfx-pi', false, 'タグに空白やカンマは含められません。'), null)
+    assert.equal(resolveTagInputError('', false, 'タグに空白やカンマは含められません。'), null)
+  })
+})
+
+describe('resolveReservationModalTarget', () => {
+  const dev1 = { device: { id: 'd1', name: 'vertfx-1', hostname: 'vertfx-1.local' } }
+  const dev2 = { device: { id: 'd2', name: 'vertfx-2', hostname: 'vertfx-2.local' } }
+
+  it('カードから開いたときは複数台でも選択欄を出さず見出しに台名を出す', () => {
+    assert.deepEqual(
+      resolveReservationModalTarget([dev1, dev2], { lockDevice: true, defaultDeviceId: 'd2' }),
+      { title: 'vertfx-2.local を予約', showDeviceSelect: false },
+    )
+  })
+
+  it('予約表から開いたときは複数台なら選択欄を出す', () => {
+    assert.deepEqual(
+      resolveReservationModalTarget([dev1, dev2], { lockDevice: false, defaultDeviceId: 'd1' }),
+      { title: 'デバイスを予約', showDeviceSelect: true },
+    )
+  })
+
+  it('台が 1 台だけのときは選択欄を出さず見出しに台名を出す', () => {
+    assert.deepEqual(
+      resolveReservationModalTarget([dev1], { lockDevice: false, defaultDeviceId: 'd1' }),
+      { title: 'vertfx-1.local を予約', showDeviceSelect: false },
+    )
   })
 })
 

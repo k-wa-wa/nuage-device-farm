@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Alert, Button, Modal, Segmented, SelectField, Stack, TextField } from '@nuage/ui'
 import { formatApiError } from '../api'
 import type { CreateReservationInput, DeviceView } from '../types'
-import { formatDeviceOptionLabel } from '../utils'
+import { formatDeviceOptionLabel, resolveReservationModalTarget } from '../utils'
 
 interface ReservationModalProps {
   open: boolean
@@ -124,22 +124,19 @@ export function ReservationModal({
     }
   }
 
-  const lockedDevice = lockDevice
-    ? (devices.find((v) => v.device.id === (defaultDeviceId || deviceId)) ?? null)
-    : devices.length === 1
-      ? devices[0]
-      : null
-  const showDeviceSelect = !lockDevice && devices.length > 1
-  const targetLabel = lockedDevice
-    ? formatDeviceOptionLabel(lockedDevice.device.name, lockedDevice.device.hostname, suffixes)
-    : null
+  const { title, showDeviceSelect } = resolveReservationModalTarget(devices, {
+    lockDevice,
+    defaultDeviceId,
+    selectedDeviceId: deviceId,
+    suffixes,
+  })
 
   return (
     <Modal
       open={open}
       onClose={onClose}
       closeDisabled={saving}
-      title={targetLabel ? `${targetLabel} を予約` : 'デバイスを予約'}
+      title={title}
       footer={
         <>
           <Button variant="secondary" onClick={onClose} disabled={saving}>

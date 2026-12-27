@@ -6,6 +6,8 @@ import type { Device, DeviceInput, DiscoveredDevice, PolicyInfo } from '../types
 import {
   normalizeSuffixes,
   normalizeTag,
+  resolveHostInputState,
+  resolveTagInputError,
   splitHostname,
   stripPastedSuffix,
   validateHostLabel,
@@ -94,13 +96,9 @@ export function DeviceFormModal({
   }, [existingTags, tags])
 
   const handleHostChange = (raw: string, isComposing: boolean) => {
-    if (isComposing) {
-      setHostLabel(raw)
-      return
-    }
-    const next = stripPastedSuffix(raw, suffixes)
-    setHostLabel(next)
-    setHostError(validateHostLabelInput(next))
+    const next = resolveHostInputState(raw, isComposing, hostError, suffixes)
+    setHostLabel(next.value)
+    setHostError(next.error)
   }
 
   const handleHostPaste = (e: ClipboardEvent<HTMLInputElement>) => {
@@ -118,8 +116,7 @@ export function DeviceFormModal({
 
   const handleTagChange = (raw: string, isComposing: boolean) => {
     setTagDraft(raw)
-    if (isComposing) return
-    setTagError(raw.trim() === '' ? null : validateTag(raw))
+    setTagError(resolveTagInputError(raw, isComposing, tagError))
   }
 
   const addTag = (raw: string): boolean => {

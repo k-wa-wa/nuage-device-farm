@@ -480,6 +480,15 @@
   margin-top: var(--space-2);
 }
 
+.nui-modal-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.nui-modal-header .nui-icon-button {
+  flex-shrink: 0;
+}
+
 /* トーストが固定ヘッダーやタブと重ならないよう画面下中央へ出す */
 .nui-toasts {
   top: auto;

@@ -160,3 +160,64 @@ export function validateTag(raw: string): string | null {
   }
   return null
 }
+
+/**
+ * ホスト名入力欄の値と即時エラーを更新する。
+ * 日本語入力の変換中は値もエラー判定も変更しない。
+ */
+export function resolveHostInputState(
+  raw: string,
+  isComposing: boolean,
+  currentError: string | null,
+  suffixes?: string[],
+): { value: string; error: string | null } {
+  if (isComposing) {
+    return { value: raw, error: currentError }
+  }
+  const value = stripPastedSuffix(raw, suffixes)
+  return { value, error: validateHostLabelInput(value) }
+}
+
+/**
+ * タグ入力欄の即時エラーを更新する。
+ * 日本語入力の変換中は判定せず、空欄はエラーにしない。
+ */
+export function resolveTagInputError(
+  raw: string,
+  isComposing: boolean,
+  currentError: string | null,
+): string | null {
+  if (isComposing) {
+    return currentError
+  }
+  return raw.trim() === '' ? null : validateTag(raw)
+}
+
+/**
+ * 予約モーダルの見出しと対象デバイス選択欄の表示有無を決める。
+ * カードから開いたとき（lockDevice=true）や台が 1 台以下のときは選択欄を出さない。
+ */
+export function resolveReservationModalTarget(
+  devices: ReadonlyArray<{ device: { id: string; name: string; hostname: string } }>,
+  opts: {
+    lockDevice: boolean
+    defaultDeviceId?: string
+    selectedDeviceId?: string
+    suffixes?: string[]
+  },
+): { title: string; showDeviceSelect: boolean } {
+  const targetId = opts.defaultDeviceId || opts.selectedDeviceId
+  const lockedDevice = opts.lockDevice
+    ? (devices.find((v) => v.device.id === targetId) ?? null)
+    : devices.length === 1
+      ? devices[0]
+      : null
+  const showDeviceSelect = !opts.lockDevice && devices.length > 1
+  const label = lockedDevice
+    ? formatDeviceOptionLabel(lockedDevice.device.name, lockedDevice.device.hostname, opts.suffixes)
+    : null
+  return {
+    title: label ? `${label} を予約` : 'デバイスを予約',
+    showDeviceSelect,
+  }
+}
