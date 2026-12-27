@@ -550,7 +550,9 @@ func cmdForward(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		cancel()
 	}
 
-	// 貸出が返却・失効・予約開始で終わったら転送も終了コードを返して終わらせる
+	// 貸出が返却・失効・予約開始で終わったら転送も終了コードを返して終わらせる。
+	// 監視中の 401/403（JWT の定期失効や SPIRE 一時不調）や一時的な通信失敗では切らず、警告して再試行する。
+	// 終了と判断するのは 404・410 か、status が active でないときに限る。
 	if *pollInterval > 0 {
 		go func() {
 			ticker := time.NewTicker(*pollInterval)
@@ -566,10 +568,11 @@ func cmdForward(ctx context.Context, args []string, stdout, stderr io.Writer) in
 							return
 						}
 						var apiErr *APIError
-						if errors.As(err, &apiErr) && (apiErr.Status == http.StatusUnauthorized || apiErr.Status == http.StatusForbidden || apiErr.Status == http.StatusNotFound || apiErr.Status == http.StatusGone) {
-							failWith(ExitCodeForError(err), fmt.Sprintf("貸出が終了または無効になった: %v", err))
+						if errors.As(err, &apiErr) && (apiErr.Status == http.StatusNotFound || apiErr.Status == http.StatusGone) {
+							failWith(ExitConflict, fmt.Sprintf("貸出が終了または無効になった: %v", err))
 							return
 						}
+						fmt.Fprintf(stderr, "貸出状態の監視に失敗した（接続は維持して再試行する）: %v\n", err)
 						continue
 					}
 					if d.Lease.Status != "active" || !time.Now().Before(d.Lease.ExpiresAt) {
@@ -598,8 +601,8 @@ func cmdForward(ctx context.Context, args []string, stdout, stderr io.Writer) in
 						fmt.Fprintf(stderr, "中継接続失敗 (port %d): %v\n", mapping.RemotePort, err)
 						_ = localConn.Close()
 						var apiErr *APIError
-						if errors.As(err, &apiErr) && (apiErr.Status == http.StatusUnauthorized || apiErr.Status == http.StatusForbidden || apiErr.Status == http.StatusNotFound || apiErr.Status == http.StatusGone) {
-							failWith(ExitCodeForError(err), err.Error())
+						if errors.As(err, &apiErr) && (apiErr.Status == http.StatusNotFound || apiErr.Status == http.StatusGone) {
+							failWith(ExitConflict, err.Error())
 						}
 						return
 					}

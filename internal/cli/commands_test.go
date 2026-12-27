@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -236,4 +237,160 @@ func TestCLIFlagsAfterPositionalArgsAndQueueCommands(t *testing.T) {
 	}
 	// unused import guard
 	_ = http.StatusOK
+}
+
+type tokenSwitchVerifier struct{ validSub string }
+
+func (v tokenSwitchVerifier) Verify(_ context.Context, raw string) (string, error) {
+	if raw == "expired.payload.sig" {
+		return "", errors.New("token expired")
+	}
+	return v.validSub, nil
+}
+
+func TestForwardSurvivesJWTExpiryAndExitsOnRelease(t *testing.T) {
+	policy := domain.Policy{
+		AllowedSuffixes: []string{".local"},
+		AllowedCIDRs:    []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+		Networks: map[string]domain.NetworkPolicySpec{
+			"lan": {Name: "lan", MDNSScanCIDR: netip.MustParsePrefix("127.0.0.1/32")},
+		},
+		DeviceTypes: map[string]domain.DeviceTypePolicy{
+			"raspberry-pi-5": {
+				AllowedPorts: []int{22},
+				HealthChecks: []domain.HealthCheckSpec{{Type: domain.HealthCheckTCP, Port: 22}},
+			},
+		},
+	}
+	sub := "spiffe://nuage/host/atelier/device-farm"
+	caller := domain.CallerIdentity{SPIFFEID: sub, AllowedApps: []string{"vertfx"}}
+	callers, err := domain.NewCallerAllowlist([]domain.CallerIdentity{caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := memory.NewStore()
+	svc := usecase.NewServer(store, store.LeaseRepo(), store.ReservationRepo(), localEchoRelay{port: 22}, hub.New(), tokenSwitchVerifier{validSub: sub}, usecase.ServerOptions{
+		Policy:  policy,
+		Callers: callers,
+		IdleTTL: 60 * time.Minute,
+	})
+	ctx := context.Background()
+	if _, err := svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name: "pi-1", Hostname: "pi-1.local", DeviceType: "raspberry-pi-5", Tags: []string{"vertfx-pi"}, Network: "lan",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acq, err := svc.AcquireLease(ctx, usecase.AcquireInput{App: "vertfx", Branch: "jwt-expire", Tags: []string{"vertfx-pi"}, Caller: caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(httpadapter.NewRouter(svc, ""))
+	defer srv.Close()
+
+	jwtPath := filepath.Join(t.TempDir(), "cli.jwt")
+	if err := os.WriteFile(jwtPath, []byte("header.payload.signature"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	localPort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	spec := "127.0.0.1:" + strconv.Itoa(localPort) + ":22"
+	var out, errBuf bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- cli.Run(ctx, []string{
+			"forward", acq.Lease.ID, spec,
+			"--secret", acq.LeaseSecret,
+			"--server", srv.URL,
+			"--jwt-file", jwtPath,
+			"--poll", "40ms",
+		}, &out, &errBuf)
+	}()
+
+	// 待ち受け開始を待って接続
+	var conn net.Conn
+	for i := 0; i < 40; i++ {
+		conn, err = net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(localPort))
+		if err == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("failed to connect to forwarded port: %v", err)
+	}
+	defer conn.Close()
+
+	// 1. まず疎通確認
+	msg1 := []byte("before-jwt-expiry")
+	if _, err := conn.Write(msg1); err != nil {
+		t.Fatal(err)
+	}
+	got1 := make([]byte, len(msg1))
+	if _, err := io.ReadFull(conn, got1); err != nil {
+		t.Fatalf("echo before JWT expiry failed: %v", err)
+	}
+	if !bytes.Equal(msg1, got1) {
+		t.Fatalf("echo mismatch: got %q want %q", got1, msg1)
+	}
+
+	// 2. JWT ファイルを期限切れへ差し替える（監視の GetLease は 401 になる）
+	if err := os.WriteFile(jwtPath, []byte("expired.payload.sig"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 監視が複数回 401 を受けるまで待機
+	time.Sleep(180 * time.Millisecond)
+
+	select {
+	case fc := <-done:
+		t.Fatalf("forward exited prematurely on JWT expiry: code=%d stderr=%s", fc, errBuf.String())
+	default:
+	}
+
+	// 進行中の接続は引き続き往復できること
+	msg2 := []byte("during-jwt-expiry")
+	if _, err := conn.Write(msg2); err != nil {
+		t.Fatalf("write during JWT expiry failed: %v", err)
+	}
+	got2 := make([]byte, len(msg2))
+	if _, err := io.ReadFull(conn, got2); err != nil {
+		t.Fatalf("echo during JWT expiry failed: %v", err)
+	}
+	if !bytes.Equal(msg2, got2) {
+		t.Fatalf("echo mismatch during JWT expiry: got %q want %q", got2, msg2)
+	}
+
+	// 新規接続が 401 で失敗しても、既存の接続と forward 本体は落ちないこと
+	cNew, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(localPort))
+	if err == nil {
+		_, _ = cNew.Read(make([]byte, 1))
+		_ = cNew.Close()
+	}
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case fc := <-done:
+		t.Fatalf("forward exited after new conn 401: code=%d stderr=%s", fc, errBuf.String())
+	default:
+	}
+
+	// 3. JWT が回復した後に貸出を返却すると、ExitConflict (5) で終了する
+	if err := os.WriteFile(jwtPath, []byte("header.payload.signature"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ReleaseLease(ctx, caller, acq.Lease.ID, acq.LeaseSecret); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case fc := <-done:
+		if fc != cli.ExitConflict {
+			t.Fatalf("expected ExitConflict (5) on release, got %d stderr=%s", fc, errBuf.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("forward did not exit after lease release")
+	}
 }

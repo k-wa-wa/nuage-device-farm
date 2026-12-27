@@ -432,3 +432,75 @@ func TestPostgresDisableAndExpiryMarkNeedsAttentionAndUpdateBlockedWhileLeased(t
 		t.Fatal("expected preempted device to be marked needs_attention")
 	}
 }
+
+func TestPostgresIdleTimeoutExpiryMarksNeedsAttention(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	dev, err := h.svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name: "pi-idle", Hostname: "pi-idle.local", DeviceType: "raspberry-pi-5", Tags: []string{"vertfx-pi"}, Network: "lan",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acq, err := h.svc.AcquireLease(ctx, usecase.AcquireInput{
+		App: "vertfx", Branch: "feat/idle", Tags: []string{"vertfx-pi"}, Caller: h.caller,
+	})
+	if err != nil || acq.Queued {
+		t.Fatalf("acquire failed: queued=%v err=%v", acq.Queued, err)
+	}
+
+	// 期限前に通信操作があれば延長され、元の期限を過ぎても失効しない
+	h.clock.Advance(45 * time.Minute)
+	if err := h.leaseRep.TouchActivity(ctx, acq.Lease.ID, h.clock.Now(), 60*time.Minute); err != nil {
+		t.Fatalf("TouchActivity failed: %v", err)
+	}
+	h.clock.Advance(20 * time.Minute) // 開始から 65 分だが最終操作から 20 分
+	events, err := h.svc.Reconcile(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("expected active lease after TouchActivity, got ended=%+v", events)
+	}
+
+	// 最終操作から 61 分放置すると idle_timeout で失効し、要確認になる
+	h.clock.Advance(41 * time.Minute)
+	events, err = h.svc.Reconcile(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Status != domain.LeaseExpired || events[0].Reason != domain.LeaseEndIdleTimeout {
+		t.Fatalf("expected idle_timeout expiration event, got %+v", events)
+	}
+	endedLease, err := h.leaseRep.GetByID(ctx, acq.Lease.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if endedLease.Status != domain.LeaseExpired || endedLease.EndedReason != domain.LeaseEndIdleTimeout || endedLease.EndedAt == nil {
+		t.Fatalf("unexpected ended lease state: %+v", endedLease)
+	}
+	afterDev, err := h.devRepo.GetByID(ctx, dev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterDev.NeedsAttention {
+		t.Fatal("expected device to be marked needs_attention after idle_timeout")
+	}
+
+	// 要確認が解除されるまで次の貸出は順番待ちになる
+	blocked, err := h.svc.AcquireLease(ctx, usecase.AcquireInput{
+		App: "vertfx", Branch: "feat/after-idle", Tags: []string{"vertfx-pi"}, Caller: h.caller,
+	})
+	if err != nil || !blocked.Queued {
+		t.Fatalf("expected needs_attention device not to be leased, got queued=%v err=%v", blocked.Queued, err)
+	}
+
+	// 解除すると順番待ちへ割り当たり、受取できる
+	if _, err := h.svc.AcknowledgeDevice(ctx, dev.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svc.ClaimQueueEntry(ctx, h.caller, blocked.QueueEntry.ID, blocked.QueueSecret); err != nil {
+		t.Fatalf("expected claim to succeed after acknowledge, got %v", err)
+	}
+}

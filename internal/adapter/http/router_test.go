@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -262,4 +263,91 @@ func TestFirstActivityExtendsLeaseEvenWithinActivityStep(t *testing.T) {
 		t.Fatalf("expected lease to be extended on first activity, got ended events: %+v", events)
 	}
 	_ = websocket.CloseNormalClosure
+}
+
+type bulkStreamRelay struct {
+	data []byte
+}
+
+func (r *bulkStreamRelay) CheckHealth(context.Context, string, string, string) (usecase.HealthCheckResult, error) {
+	return usecase.HealthCheckResult{Healthy: true, Message: "正常"}, nil
+}
+func (r *bulkStreamRelay) Discover(context.Context, string) ([]domain.DiscoveredDevice, error) {
+	return nil, nil
+}
+func (r *bulkStreamRelay) DialForward(context.Context, string, string, string, int) (io.ReadWriteCloser, error) {
+	c1, c2 := net.Pipe()
+	go func() {
+		defer c2.Close()
+		_, _ = c2.Write(r.data)
+	}()
+	return c1, nil
+}
+
+func TestHandleForwardBackpressureDoesNotDropData(t *testing.T) {
+	// 10 秒を超える背圧でも書き込み期限で切れずに全量届くことを確かめる
+	payloadSize := 4 * 1024 * 1024
+	payload := make([]byte, payloadSize)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	relay := &bulkStreamRelay{data: payload}
+
+	caller := domain.CallerIdentity{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}}
+	callers, err := domain.NewCallerAllowlist([]domain.CallerIdentity{caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := memory.NewStore()
+	svc := usecase.NewServer(store, store.LeaseRepo(), store.ReservationRepo(), relay, hub.New(), fixedVerifier{sub: caller.SPIFFEID}, usecase.ServerOptions{
+		Policy:  newTestPolicy(),
+		Callers: callers,
+		IdleTTL: 60 * time.Minute,
+	})
+	ctx := context.Background()
+	if _, err := svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name: "pi-1", Hostname: "pi-1.local", DeviceType: "raspberry-pi-5", Tags: []string{"vertfx-pi"}, Network: "lan",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acq, err := svc.AcquireLease(ctx, usecase.AcquireInput{App: "vertfx", Branch: "backpressure", Tags: []string{"vertfx-pi"}, Caller: caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(httpadapter.NewRouter(svc, ""))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/leases/" + acq.Lease.ID + "/forward?port=22"
+	headers := http.Header{}
+	headers.Set("Authorization", "Bearer valid.jwt.token")
+	headers.Set("X-Lease-Secret", acq.LeaseSecret)
+	wsConn, _, err := websocket.DefaultDialer.Dial(wsURL, headers)
+	if err != nil {
+		t.Fatalf("ws dial failed: %v", err)
+	}
+	defer wsConn.Close()
+
+	// 最初のチャンクだけ受け取り、受け手が 11.5 秒停止する（旧 10 秒の書き込み期限を超える）
+	var got bytes.Buffer
+	_, first, err := wsConn.ReadMessage()
+	if err != nil {
+		t.Fatalf("first read failed: %v", err)
+	}
+	got.Write(first)
+
+	time.Sleep(11500 * time.Millisecond)
+
+	for got.Len() < len(payload) {
+		msgType, chunk, err := wsConn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read stopped early at %d/%d bytes: %v", got.Len(), len(payload), err)
+		}
+		if msgType == websocket.BinaryMessage {
+			got.Write(chunk)
+		}
+	}
+	if !bytes.Equal(got.Bytes(), payload) {
+		t.Fatalf("payload mismatch: got %d bytes want %d bytes", got.Len(), len(payload))
+	}
 }

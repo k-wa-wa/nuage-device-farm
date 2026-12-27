@@ -20,8 +20,6 @@ import (
 
 const (
 	wsPingInterval = 20 * time.Second
-	wsPongWait     = 60 * time.Second
-	wsWriteWait    = 10 * time.Second
 )
 
 // ServerHandler は予約サーバーの HTTP / WebSocket ハンドラである。
@@ -574,10 +572,6 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 	}
 
 	wsConn.SetReadLimit(1 << 20)
-	_ = wsConn.SetReadDeadline(time.Now().Add(wsPongWait))
-	wsConn.SetPongHandler(func(string) error {
-		return wsConn.SetReadDeadline(time.Now().Add(wsPongWait))
-	})
 
 	var wsWriteMu sync.Mutex
 	go func() {
@@ -586,7 +580,8 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 		_ = remote.Close()
 	}()
 
-	// 無通信 SSH が途中のプロキシに切られないよう ping を送る
+	// 無通信 SSH が途中のプロキシに切られないよう ping を送る。
+	// データ書き込み中（背圧）はスキップし、書き込み期限を付けずに正常な背圧での切断を防ぐ。
 	go func() {
 		ticker := time.NewTicker(wsPingInterval)
 		defer ticker.Stop()
@@ -595,8 +590,10 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				wsWriteMu.Lock()
-				_ = wsConn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+				if !wsWriteMu.TryLock() {
+					continue
+				}
+				_ = wsConn.SetWriteDeadline(time.Time{})
 				err := wsConn.WriteMessage(websocket.PingMessage, nil)
 				wsWriteMu.Unlock()
 				if err != nil {
@@ -638,7 +635,7 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 			if n > 0 {
 				touch()
 				wsWriteMu.Lock()
-				_ = wsConn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+				_ = wsConn.SetWriteDeadline(time.Time{})
 				writeErr := wsConn.WriteMessage(websocket.BinaryMessage, buf[:n])
 				wsWriteMu.Unlock()
 				if writeErr != nil {

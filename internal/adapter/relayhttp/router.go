@@ -19,8 +19,6 @@ import (
 
 const (
 	wsPingInterval = 20 * time.Second
-	wsPongWait     = 60 * time.Second
-	wsWriteWait    = 10 * time.Second
 )
 
 // Handler は中継役（egress-gateway）の HTTP / WebSocket ハンドラである。
@@ -177,12 +175,10 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	wsConn.SetReadLimit(1 << 20)
-	_ = wsConn.SetReadDeadline(time.Now().Add(wsPongWait))
-	wsConn.SetPongHandler(func(string) error {
-		return wsConn.SetReadDeadline(time.Now().Add(wsPongWait))
-	})
 
 	var wsWriteMu sync.Mutex
+	// 無通信時の接続維持のため ping を送る。
+	// データ書き込み中（背圧）はスキップし、書き込み期限を付けずに正常な背圧での切断を防ぐ。
 	go func() {
 		ticker := time.NewTicker(wsPingInterval)
 		defer ticker.Stop()
@@ -191,8 +187,10 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				wsWriteMu.Lock()
-				_ = wsConn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+				if !wsWriteMu.TryLock() {
+					continue
+				}
+				_ = wsConn.SetWriteDeadline(time.Time{})
 				err := wsConn.WriteMessage(websocket.PingMessage, nil)
 				wsWriteMu.Unlock()
 				if err != nil {
@@ -232,7 +230,7 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 			n, readErr := tcpConn.Read(buf)
 			if n > 0 {
 				wsWriteMu.Lock()
-				_ = wsConn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+				_ = wsConn.SetWriteDeadline(time.Time{})
 				writeErr := wsConn.WriteMessage(websocket.BinaryMessage, buf[:n])
 				wsWriteMu.Unlock()
 				if writeErr != nil {

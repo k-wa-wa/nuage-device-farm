@@ -342,20 +342,11 @@ func (c *Client) DialForwardWS(ctx context.Context, leaseID, secret string, remo
 	return conn, nil
 }
 
-const (
-	wsReadWait  = 60 * time.Second
-	wsWriteWait = 10 * time.Second
-)
-
 // BridgeTCPAndWS はローカル TCP 接続と WebSocket 接続のバイト列を双方向に中継する。
+// 背圧による切断を防ぐため、データ読み書きおよび pong 応答には期限を付けない。
 func BridgeTCPAndWS(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *websocket.Conn) error {
-	_ = wsConn.SetReadDeadline(time.Now().Add(wsReadWait))
 	wsConn.SetPingHandler(func(appData string) error {
-		_ = wsConn.SetReadDeadline(time.Now().Add(wsReadWait))
-		return wsConn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(wsWriteWait))
-	})
-	wsConn.SetPongHandler(func(string) error {
-		return wsConn.SetReadDeadline(time.Now().Add(wsReadWait))
+		return wsConn.WriteControl(websocket.PongMessage, []byte(appData), time.Time{})
 	})
 
 	bctx, cancel := context.WithCancel(ctx)
@@ -380,7 +371,7 @@ func BridgeTCPAndWS(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *web
 			n, err := tcpConn.Read(buf)
 			if n > 0 {
 				wsWriteMu.Lock()
-				_ = wsConn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+				_ = wsConn.SetWriteDeadline(time.Time{})
 				werr := wsConn.WriteMessage(websocket.BinaryMessage, buf[:n])
 				wsWriteMu.Unlock()
 				if werr != nil {
@@ -406,7 +397,6 @@ func BridgeTCPAndWS(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *web
 				cancel()
 				return
 			}
-			_ = wsConn.SetReadDeadline(time.Now().Add(wsReadWait))
 			if msgType != websocket.BinaryMessage || len(data) == 0 {
 				continue
 			}
