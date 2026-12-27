@@ -175,15 +175,17 @@ func toReservationDTO(r domain.Reservation) ReservationDTO {
 
 // QueueDTO は秘密値を含まない順番待ち表現。
 type QueueDTO struct {
-	ID               string    `json:"id"`
-	App              string    `json:"app"`
-	Branch           string    `json:"branch"`
-	RequestedTags    []string  `json:"requested_tags"`
-	CallerSPIFFEID   string    `json:"caller_spiffe_id"`
-	Status           string    `json:"status"`
-	AssignedDeviceID *string   `json:"assigned_device_id,omitempty"`
-	Position         int       `json:"position,omitempty"`
-	CreatedAt        time.Time `json:"created_at"`
+	ID               string     `json:"id"`
+	App              string     `json:"app"`
+	Branch           string     `json:"branch"`
+	RequestedTags    []string   `json:"requested_tags"`
+	CallerSPIFFEID   string     `json:"caller_spiffe_id"`
+	Status           string     `json:"status"`
+	AssignedDeviceID *string    `json:"assigned_device_id,omitempty"`
+	Position         int        `json:"position,omitempty"`
+	HeartbeatAt      time.Time  `json:"heartbeat_at"`
+	ClaimExpiresAt   *time.Time `json:"claim_expires_at,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
 }
 
 func toQueueDTO(q domain.QueueEntry, pos int) QueueDTO {
@@ -200,6 +202,8 @@ func toQueueDTO(q domain.QueueEntry, pos int) QueueDTO {
 		Status:           string(q.Status),
 		AssignedDeviceID: q.AssignedDeviceID,
 		Position:         pos,
+		HeartbeatAt:      q.HeartbeatAt,
+		ClaimExpiresAt:   q.ClaimExpiresAt,
 		CreatedAt:        q.CreatedAt,
 	}
 }

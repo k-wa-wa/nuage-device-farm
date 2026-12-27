@@ -8,12 +8,58 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+type boolFlag interface {
+	IsBoolFlag() bool
+}
+
+// parseInterspersed は位置引数の前後どちらにフラグがあっても解釈する。
+// Go 標準 flag.FlagSet は最初の位置引数で解析を止めるため、先にフラグを前へ寄せる。
+func parseInterspersed(fs *flag.FlagSet, args []string) error {
+	var flagsPart []string
+	var posPart []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			posPart = append(posPart, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			posPart = append(posPart, arg)
+			continue
+		}
+		trimmed := strings.TrimPrefix(arg, "--")
+		if trimmed == arg {
+			trimmed = strings.TrimPrefix(arg, "-")
+		}
+		name, _, hasEq := strings.Cut(trimmed, "=")
+		f := fs.Lookup(name)
+		if f == nil {
+			flagsPart = append(flagsPart, arg)
+			continue
+		}
+		flagsPart = append(flagsPart, arg)
+		if hasEq {
+			continue
+		}
+		if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
+			continue
+		}
+		if i+1 < len(args) {
+			i++
+			flagsPart = append(flagsPart, args[i])
+		}
+	}
+	return fs.Parse(append(flagsPart, posPart...))
+}
 
 type stringList []string
 
@@ -70,6 +116,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch cmd {
 	case "acquire":
 		return cmdAcquire(ctx, rest, stdout, stderr)
+	case "claim":
+		return cmdClaim(ctx, rest, stdout, stderr)
+	case "cancel":
+		return cmdCancel(ctx, rest, stdout, stderr)
 	case "forward":
 		return cmdForward(ctx, rest, stdout, stderr)
 	case "renew":
@@ -91,6 +141,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `使い方:
   dfarm acquire --app <app> --branch <branch> [--tag <tag>...] [--wait] [--json]
+  dfarm claim   <queue_id> [--secret <secret>] [--json]
+  dfarm cancel  <queue_id> [--secret <secret>] [--json]
   dfarm forward <lease_id> <local:remote>... [--secret <secret>]
   dfarm renew   <lease_id> [--secret <secret>] [--json]
   dfarm release <lease_id> [--secret <secret>] [--json]
@@ -99,7 +151,7 @@ func printUsage(w io.Writer) {
 共通環境変数 / フラグ:
   DEVICE_FARM_SERVER_URL    (--server)       予約サーバーの URL
   DEVICE_FARM_JWT_FILE      (--jwt-file)     SPIFFE JWT-SVID ファイルのパス（毎回読む）
-  DEVICE_FARM_LEASE_SECRET  (--secret)       貸出の秘密値`)
+  DEVICE_FARM_LEASE_SECRET  (--secret)       貸出または順番待ちの秘密値`)
 }
 
 func addCommonFlags(fs *flag.FlagSet) (server *string, jwtFile *string, jsonOut *bool) {
@@ -144,7 +196,7 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	fs.Var(&tags, "tag", "要求タグ（複数指定可）")
 	wait := fs.Bool("wait", false, "空きが無ければ順番待ちして取得できるまで待つ")
 	pollInterval := fs.Duration("poll", 2*time.Second, "順番待ち確認の間隔")
-	if err := fs.Parse(args); err != nil {
+	if err := parseInterspersed(fs, args); err != nil {
 		return ExitUsage
 	}
 	if strings.TrimSpace(*app) == "" || strings.TrimSpace(*branch) == "" {
@@ -169,6 +221,11 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		for {
 			select {
 			case <-ctx.Done():
+				cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if err := c.CancelQueue(cancelCtx, qid, qsec); err != nil {
+					fmt.Fprintf(stderr, "順番待ちの自動取消に失敗した: %v\n", err)
+				}
+				cancel()
 				return ExitInterrupted
 			case <-ticker.C:
 				q, err := c.GetQueue(ctx, qid, qsec)
@@ -193,6 +250,10 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 					fmt.Fprintln(stderr, "順番待ちが取り消された")
 					return ExitConflict
 				}
+				if q.Status == "expired" {
+					fmt.Fprintln(stderr, "順番待ちの期限が切れた")
+					return ExitConflict
+				}
 			}
 		}
 	}
@@ -213,13 +274,88 @@ done:
 	return ExitOK
 }
 
+func cmdClaim(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("claim", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	server, jwtFile, jsonOut := addCommonFlags(fs)
+	secret := fs.String("secret", "", "順番待ちの秘密値")
+	secretFile := fs.String("secret-file", "", "順番待ちの秘密値ファイル")
+	if err := parseInterspersed(fs, args); err != nil {
+		return ExitUsage
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "使い方: dfarm claim <queue_id> [--secret <secret>]")
+		return ExitUsage
+	}
+	queueID := fs.Arg(0)
+	sec, err := resolveSecret(*secret, *secretFile)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitUsage
+	}
+	c, err := NewClient(*server, *jwtFile)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitUsage
+	}
+	res, err := c.ClaimQueue(ctx, queueID, sec)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitCodeForError(err)
+	}
+	if *jsonOut {
+		printJSON(stdout, res)
+	} else if res.Lease != nil && res.Device != nil {
+		fmt.Fprintf(stdout, "受取成功: lease_id=%s device=%s (%s) expires_at=%s\n",
+			res.Lease.ID, res.Device.Name, res.Device.Hostname, res.Lease.ExpiresAt.Format(time.RFC3339))
+		fmt.Fprintf(stdout, "lease_secret=%s\n", res.LeaseSecret)
+	}
+	return ExitOK
+}
+
+func cmdCancel(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("cancel", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	server, jwtFile, jsonOut := addCommonFlags(fs)
+	secret := fs.String("secret", "", "順番待ちの秘密値")
+	secretFile := fs.String("secret-file", "", "順番待ちの秘密値ファイル")
+	if err := parseInterspersed(fs, args); err != nil {
+		return ExitUsage
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "使い方: dfarm cancel <queue_id> [--secret <secret>]")
+		return ExitUsage
+	}
+	queueID := fs.Arg(0)
+	sec, err := resolveSecret(*secret, *secretFile)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitUsage
+	}
+	c, err := NewClient(*server, *jwtFile)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitUsage
+	}
+	if err := c.CancelQueue(ctx, queueID, sec); err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitCodeForError(err)
+	}
+	if *jsonOut {
+		printJSON(stdout, map[string]any{"cancelled": true, "queue_id": queueID})
+	} else {
+		fmt.Fprintf(stdout, "順番待ちを取り消した: queue_id=%s\n", queueID)
+	}
+	return ExitOK
+}
+
 func cmdRenew(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("renew", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	server, jwtFile, jsonOut := addCommonFlags(fs)
 	secret := fs.String("secret", "", "貸出の秘密値")
 	secretFile := fs.String("secret-file", "", "貸出の秘密値ファイル")
-	if err := fs.Parse(args); err != nil {
+	if err := parseInterspersed(fs, args); err != nil {
 		return ExitUsage
 	}
 	if fs.NArg() != 1 {
@@ -256,7 +392,7 @@ func cmdRelease(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	server, jwtFile, jsonOut := addCommonFlags(fs)
 	secret := fs.String("secret", "", "貸出の秘密値")
 	secretFile := fs.String("secret-file", "", "貸出の秘密値ファイル")
-	if err := fs.Parse(args); err != nil {
+	if err := parseInterspersed(fs, args); err != nil {
 		return ExitUsage
 	}
 	if fs.NArg() != 1 {
@@ -291,7 +427,7 @@ func cmdList(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	server, jwtFile, jsonOut := addCommonFlags(fs)
-	if err := fs.Parse(args); err != nil {
+	if err := parseInterspersed(fs, args); err != nil {
 		return ExitUsage
 	}
 	c, err := NewClient(*server, *jwtFile)
@@ -332,7 +468,8 @@ func cmdForward(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	server, jwtFile, _ := addCommonFlags(fs)
 	secret := fs.String("secret", "", "貸出の秘密値")
 	secretFile := fs.String("secret-file", "", "貸出の秘密値ファイル")
-	if err := fs.Parse(args); err != nil {
+	pollInterval := fs.Duration("poll", 5*time.Second, "貸出有効性の監視間隔")
+	if err := parseInterspersed(fs, args); err != nil {
 		return ExitUsage
 	}
 	if fs.NArg() < 2 {
@@ -360,6 +497,23 @@ func cmdForward(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		return ExitUsage
 	}
 
+	// 待ち受けを開く前に貸出の有効性・秘密値・許可ポートを検証する
+	detail, err := c.GetLease(ctx, leaseID, sec)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitCodeForError(err)
+	}
+	if detail.Lease.Status != "active" || !time.Now().Before(detail.Lease.ExpiresAt) {
+		fmt.Fprintf(stderr, "貸出が有効ではない (status=%s)\n", detail.Lease.Status)
+		return ExitConflict
+	}
+	for _, m := range mappings {
+		if len(detail.AllowedPorts) > 0 && !slices.Contains(detail.AllowedPorts, m.RemotePort) {
+			fmt.Fprintf(stderr, "ポート %d はデバイスタイプ %q で許可されていない\n", m.RemotePort, detail.Device.DeviceType)
+			return ExitAuth
+		}
+	}
+
 	var listeners []net.Listener
 	for _, m := range mappings {
 		addr := net.JoinHostPort(m.LocalAddr, strconv.Itoa(m.LocalPort))
@@ -384,6 +538,49 @@ func cmdForward(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		}
 	}()
 
+	var exitMu sync.Mutex
+	exitCode := ExitOK
+	failWith := func(code int, msg string) {
+		exitMu.Lock()
+		if exitCode == ExitOK {
+			exitCode = code
+			fmt.Fprintln(stderr, msg)
+		}
+		exitMu.Unlock()
+		cancel()
+	}
+
+	// 貸出が返却・失効・予約開始で終わったら転送も終了コードを返して終わらせる
+	if *pollInterval > 0 {
+		go func() {
+			ticker := time.NewTicker(*pollInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-fctx.Done():
+					return
+				case <-ticker.C:
+					d, err := c.GetLease(fctx, leaseID, sec)
+					if err != nil {
+						if fctx.Err() != nil {
+							return
+						}
+						var apiErr *APIError
+						if errors.As(err, &apiErr) && (apiErr.Status == http.StatusUnauthorized || apiErr.Status == http.StatusForbidden || apiErr.Status == http.StatusNotFound || apiErr.Status == http.StatusGone) {
+							failWith(ExitCodeForError(err), fmt.Sprintf("貸出が終了または無効になった: %v", err))
+							return
+						}
+						continue
+					}
+					if d.Lease.Status != "active" || !time.Now().Before(d.Lease.ExpiresAt) {
+						failWith(ExitConflict, fmt.Sprintf("貸出が終了した (status=%s)", d.Lease.Status))
+						return
+					}
+				}
+			}
+		}()
+	}
+
 	var wg sync.WaitGroup
 	for i, ln := range listeners {
 		m := mappings[i]
@@ -400,6 +597,10 @@ func cmdForward(ctx context.Context, args []string, stdout, stderr io.Writer) in
 					if err != nil {
 						fmt.Fprintf(stderr, "中継接続失敗 (port %d): %v\n", mapping.RemotePort, err)
 						_ = localConn.Close()
+						var apiErr *APIError
+						if errors.As(err, &apiErr) && (apiErr.Status == http.StatusUnauthorized || apiErr.Status == http.StatusForbidden || apiErr.Status == http.StatusNotFound || apiErr.Status == http.StatusGone) {
+							failWith(ExitCodeForError(err), err.Error())
+						}
 						return
 					}
 					if err := BridgeTCPAndWS(fctx, localConn, wsConn); err != nil {
@@ -413,5 +614,7 @@ func cmdForward(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	if ctx.Err() != nil {
 		return ExitInterrupted
 	}
-	return ExitOK
+	exitMu.Lock()
+	defer exitMu.Unlock()
+	return exitCode
 }

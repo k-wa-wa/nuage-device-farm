@@ -94,7 +94,7 @@ func main() {
 	cliJWTPath := filepath.Join(*jwtDir, "cli.jwt")
 	srvJWTPath := filepath.Join(*jwtDir, "server.jwt")
 	_ = os.WriteFile(cliJWTPath, []byte(sign("spiffe://nuage/host/atelier/device-farm", "device-farm")), 0o600)
-	_ = os.WriteFile(srvJWTPath, []byte(sign("spiffe://nuage/ns/nuage-device-farm/sa/server", "device-farm-relay")), 0o600)
+	_ = os.WriteFile(srvJWTPath, []byte(sign("spiffe://nuage/ns/nuage-device-farm/sa/device-farm-server", "device-farm-relay")), 0o600)
 
 	// 2. 擬似デバイス (TCP エコーサーバー)
 	echoLn, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -162,7 +162,7 @@ func main() {
 	)
 	dialer := tcpdial.NewDialer(policy, 2*time.Second)
 	relayVerifier := spiffe.NewVerifier(jwksSrv.URL, "device-farm-relay")
-	relaySvc := usecase.NewRelay(policy, []string{"spiffe://nuage/ns/nuage-device-farm/sa/server"}, relayVerifier, resolver, dialer, dialer)
+	relaySvc := usecase.NewRelay(policy, []string{"spiffe://nuage/ns/nuage-device-farm/sa/device-farm-server"}, relayVerifier, resolver, dialer, dialer)
 	relaySrv := httptest.NewServer(relayhttp.NewRouter(relaySvc, "lan"))
 	defer relaySrv.Close()
 

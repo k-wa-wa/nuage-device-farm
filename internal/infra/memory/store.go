@@ -191,11 +191,20 @@ func (s *Store) hasActiveReservationLocked(deviceID string, now time.Time) bool 
 	return false
 }
 
-func (s *Store) hasAssignedQueueLocked(deviceID string) bool {
-	for _, q := range s.queue {
-		if q.Status == domain.QueueAssigned && q.AssignedDeviceID != nil && *q.AssignedDeviceID == deviceID {
-			return true
+func (s *Store) hasAssignedQueueLocked(deviceID string, now time.Time) bool {
+	for id, q := range s.queue {
+		if q.Status != domain.QueueAssigned || q.AssignedDeviceID == nil || *q.AssignedDeviceID != deviceID {
+			continue
 		}
+		if q.ClaimExpiresAt != nil && !q.ClaimExpiresAt.After(now) {
+			q.Status = domain.QueueExpired
+			q.AssignedDeviceID = nil
+			q.ClaimExpiresAt = nil
+			q.UpdatedAt = now
+			s.queue[id] = q
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -236,7 +245,7 @@ func (ls *LeaseStore) TryAcquire(_ context.Context, in usecase.AcquireTxInput) (
 		if !d.CanAutoLease() || !d.HasAllTags(in.RequestedTags) {
 			continue
 		}
-		if s.hasActiveLeaseLocked(d.ID) || s.hasActiveReservationLocked(d.ID, in.Now) || s.hasAssignedQueueLocked(d.ID) {
+		if s.hasActiveLeaseLocked(d.ID) || s.hasActiveReservationLocked(d.ID, in.Now) || s.hasAssignedQueueLocked(d.ID, in.Now) {
 			continue
 		}
 		candidates = append(candidates, d)
@@ -456,7 +465,7 @@ func (ls *LeaseStore) ShortenActiveLeasesForReservation(_ context.Context, devic
 	return events, nil
 }
 
-func (ls *LeaseStore) EndActiveLeasesForDevice(_ context.Context, deviceID string, status domain.LeaseStatus, reason domain.LeaseEndedReason, now time.Time) ([]usecase.EndedLeaseEvent, error) {
+func (ls *LeaseStore) EndActiveLeasesForDevice(_ context.Context, deviceID string, status domain.LeaseStatus, reason domain.LeaseEndedReason, now time.Time, markNeedsAttention bool, attentionReason string) ([]usecase.EndedLeaseEvent, error) {
 	s := ls.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -476,6 +485,14 @@ func (ls *LeaseStore) EndActiveLeasesForDevice(_ context.Context, deviceID strin
 			Status:   status,
 			Reason:   reason,
 		})
+	}
+	if markNeedsAttention && len(events) > 0 {
+		if d, exists := s.devices[deviceID]; exists {
+			d.NeedsAttention = true
+			d.AttentionReason = attentionReason
+			d.UpdatedAt = now
+			s.devices[deviceID] = d
+		}
 	}
 	return events, nil
 }
@@ -500,6 +517,10 @@ func (ls *LeaseStore) Enqueue(_ context.Context, entry domain.QueueEntry) (domai
 	ls.s.mu.Lock()
 	defer ls.s.mu.Unlock()
 	entry.Status = domain.QueueWaiting
+	if entry.HeartbeatAt.IsZero() {
+		entry.HeartbeatAt = entry.CreatedAt
+	}
+	entry.ClaimExpiresAt = nil
 	entry.RequestedTags = append([]string(nil), entry.RequestedTags...)
 	ls.s.queue[entry.ID] = entry
 	return entry, ls.queuePositionLocked(entry), nil
@@ -513,6 +534,19 @@ func (ls *LeaseStore) GetQueueEntry(_ context.Context, id string) (domain.QueueE
 		return domain.QueueEntry{}, 0, domain.ErrNotFound
 	}
 	return q, ls.queuePositionLocked(q), nil
+}
+
+func (ls *LeaseStore) TouchQueueHeartbeat(_ context.Context, queueID string, now time.Time) error {
+	ls.s.mu.Lock()
+	defer ls.s.mu.Unlock()
+	q, ok := ls.s.queue[queueID]
+	if !ok || q.Status != domain.QueueWaiting {
+		return nil
+	}
+	q.HeartbeatAt = now
+	q.UpdatedAt = now
+	ls.s.queue[queueID] = q
+	return nil
 }
 
 func (ls *LeaseStore) ListWaitingQueue(_ context.Context) ([]domain.QueueEntry, error) {
@@ -533,17 +567,40 @@ func (ls *LeaseStore) ListWaitingQueue(_ context.Context) ([]domain.QueueEntry, 
 	return out, nil
 }
 
-func (ls *LeaseStore) AssignWaitingQueue(_ context.Context, now time.Time) error {
+func (ls *LeaseStore) AssignWaitingQueue(_ context.Context, now time.Time, waitTTL, claimTTL time.Duration) error {
 	s := ls.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if waitTTL > 0 {
+		waitCutoff := now.Add(-waitTTL)
+		for id, q := range s.queue {
+			if q.Status == domain.QueueWaiting && !q.HeartbeatAt.After(waitCutoff) {
+				q.Status = domain.QueueExpired
+				q.AssignedDeviceID = nil
+				q.ClaimExpiresAt = nil
+				q.UpdatedAt = now
+				s.queue[id] = q
+			}
+		}
+	}
 
 	for id, q := range s.queue {
 		if q.Status != domain.QueueAssigned {
 			continue
 		}
+		if q.ClaimExpiresAt != nil && !q.ClaimExpiresAt.After(now) {
+			q.Status = domain.QueueExpired
+			q.AssignedDeviceID = nil
+			q.ClaimExpiresAt = nil
+			q.UpdatedAt = now
+			s.queue[id] = q
+			continue
+		}
 		if q.AssignedDeviceID == nil {
 			q.Status = domain.QueueWaiting
+			q.ClaimExpiresAt = nil
+			q.HeartbeatAt = now
 			q.UpdatedAt = now
 			s.queue[id] = q
 			continue
@@ -552,6 +609,8 @@ func (ls *LeaseStore) AssignWaitingQueue(_ context.Context, now time.Time) error
 		if !ok || !d.CanAutoLease() || s.hasActiveReservationLocked(d.ID, now) {
 			q.Status = domain.QueueWaiting
 			q.AssignedDeviceID = nil
+			q.ClaimExpiresAt = nil
+			q.HeartbeatAt = now
 			q.UpdatedAt = now
 			s.queue[id] = q
 		}
@@ -576,7 +635,7 @@ func (ls *LeaseStore) AssignWaitingQueue(_ context.Context, now time.Time) error
 			if !d.CanAutoLease() || !d.HasAllTags(q.RequestedTags) {
 				continue
 			}
-			if s.hasActiveLeaseLocked(d.ID) || s.hasActiveReservationLocked(d.ID, now) || s.hasAssignedQueueLocked(d.ID) {
+			if s.hasActiveLeaseLocked(d.ID) || s.hasActiveReservationLocked(d.ID, now) || s.hasAssignedQueueLocked(d.ID, now) {
 				continue
 			}
 			if devID == "" || d.ID < devID {
@@ -589,6 +648,12 @@ func (ls *LeaseStore) AssignWaitingQueue(_ context.Context, now time.Time) error
 		q.Status = domain.QueueAssigned
 		idCopy := devID
 		q.AssignedDeviceID = &idCopy
+		if claimTTL > 0 {
+			exp := now.Add(claimTTL)
+			q.ClaimExpiresAt = &exp
+		} else {
+			q.ClaimExpiresAt = nil
+		}
 		q.UpdatedAt = now
 		s.queue[q.ID] = q
 	}
@@ -609,19 +674,22 @@ func (ls *LeaseStore) ClaimAssignedQueue(_ context.Context, queueID string, expe
 	if q.Status != domain.QueueAssigned || q.AssignedDeviceID == nil {
 		return usecase.AcquireTxResult{}, fmt.Errorf("%w: まだ割り当てられていない", domain.ErrConflict)
 	}
-	dev, ok := s.devices[*q.AssignedDeviceID]
-	if !ok || !dev.CanAutoLease() {
-		q.Status = domain.QueueWaiting
+	if q.ClaimExpiresAt != nil && !q.ClaimExpiresAt.After(now) {
+		q.Status = domain.QueueExpired
 		q.AssignedDeviceID = nil
+		q.ClaimExpiresAt = nil
 		q.UpdatedAt = now
 		s.queue[queueID] = q
-		return usecase.AcquireTxResult{}, domain.ErrNoDeviceReady
+		return usecase.AcquireTxResult{}, fmt.Errorf("%w: 受取期限が切れている", domain.ErrConflict)
 	}
+	dev, ok := s.devices[*q.AssignedDeviceID]
 	nextRes := s.nextReservationStartLocked(dev.ID, now)
 	exp := domain.ComputeLeaseExpiry(now, idleTTL, nextRes)
-	if !exp.After(now) {
+	if !ok || !dev.CanAutoLease() || s.hasActiveLeaseLocked(dev.ID) || s.hasActiveReservationLocked(dev.ID, now) || !exp.After(now) {
 		q.Status = domain.QueueWaiting
 		q.AssignedDeviceID = nil
+		q.ClaimExpiresAt = nil
+		q.HeartbeatAt = now
 		q.UpdatedAt = now
 		s.queue[queueID] = q
 		return usecase.AcquireTxResult{}, domain.ErrNoDeviceReady
@@ -641,6 +709,7 @@ func (ls *LeaseStore) ClaimAssignedQueue(_ context.Context, queueID string, expe
 	}
 	s.leases[lease.ID] = lease
 	q.Status = domain.QueueClaimed
+	q.ClaimExpiresAt = nil
 	q.UpdatedAt = now
 	s.queue[queueID] = q
 	return usecase.AcquireTxResult{Lease: lease, Device: dev}, nil
@@ -659,6 +728,23 @@ func (ls *LeaseStore) CancelQueueEntry(_ context.Context, queueID string, expect
 	}
 	q.Status = domain.QueueCancelled
 	q.AssignedDeviceID = nil
+	q.ClaimExpiresAt = nil
+	q.UpdatedAt = now
+	s.queue[queueID] = q
+	return nil
+}
+
+func (ls *LeaseStore) ForceCancelQueueEntry(_ context.Context, queueID string, now time.Time) error {
+	s := ls.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q, ok := s.queue[queueID]
+	if !ok || (q.Status != domain.QueueWaiting && q.Status != domain.QueueAssigned) {
+		return domain.ErrNotFound
+	}
+	q.Status = domain.QueueCancelled
+	q.AssignedDeviceID = nil
+	q.ClaimExpiresAt = nil
 	q.UpdatedAt = now
 	s.queue[queueID] = q
 	return nil

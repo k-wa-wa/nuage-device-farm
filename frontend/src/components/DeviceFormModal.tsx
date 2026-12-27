@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Radar } from 'lucide-react'
 import { Alert, Button, Chip, Modal, SelectField, Stack, TextField } from '@nuage/ui'
-import { discoverDevices } from '../api'
+import { discoverDevices, formatApiError } from '../api'
 import type { Device, DeviceInput, DiscoveredDevice, PolicyInfo } from '../types'
 
 interface DeviceFormModalProps {
@@ -67,7 +67,7 @@ export function DeviceFormModal({
       const list = await discoverDevices(network || networkOptions[0] || 'lan')
       setCandidates(list)
     } catch (err) {
-      setDiscoverError(err instanceof Error ? err.message : '機器の探索に失敗しました。')
+      setDiscoverError(formatApiError(err, '機器の探索に失敗しました。'))
       setCandidates([])
     } finally {
       setDiscovering(false)
@@ -101,7 +101,7 @@ export function DeviceFormModal({
       })
       onClose()
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存に失敗しました。')
+      setError(formatApiError(err, '保存に失敗しました。'))
     } finally {
       setSaving(false)
     }

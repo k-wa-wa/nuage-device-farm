@@ -107,7 +107,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 	if err := os.WriteFile(cliJWT, []byte(sign("spiffe://nuage/host/atelier/device-farm", "device-farm", nowFn().Add(2*time.Hour))), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(srvJWT, []byte(sign("spiffe://nuage/ns/nuage-device-farm/sa/server", "device-farm-relay", nowFn().Add(2*time.Hour))), 0o600); err != nil {
+	if err := os.WriteFile(srvJWT, []byte(sign("spiffe://nuage/ns/nuage-device-farm/sa/device-farm-server", "device-farm-relay", nowFn().Add(2*time.Hour))), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -194,7 +194,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 	)
 	dialer := tcpdial.NewDialer(policy, 2*time.Second)
 	relayVerifier := spiffe.NewVerifier(jwksSrv.URL, "device-farm-relay", spiffe.WithNowFunc(nowFn))
-	relaySvc := usecase.NewRelay(policy, []string{"spiffe://nuage/ns/nuage-device-farm/sa/server"}, relayVerifier, resolver, dialer, dialer)
+	relaySvc := usecase.NewRelay(policy, []string{"spiffe://nuage/ns/nuage-device-farm/sa/device-farm-server"}, relayVerifier, resolver, dialer, dialer)
 	relaySrv := httptest.NewServer(relayhttp.NewRouter(relaySvc, "lan"))
 
 	store := memory.NewStore()
@@ -494,6 +494,19 @@ func TestOfflineDNSNotFoundSeparatedAndRelayRejectsDisallowed(t *testing.T) {
 	resp2.Body.Close()
 	if resp2.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 from relay for disallowed host, got %d", resp2.StatusCode)
+	}
+
+	// 許可された .local ホストでも許可外ポートは中継役が 403 で拒否する
+	wsURLPort := env.relayURL + "/ws/forward?host=fake-pi-1.local&type=raspberry-pi-5&port=9999"
+	req3, _ := http.NewRequest(http.MethodGet, wsURLPort, nil)
+	req3.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(srvTok)))
+	resp3, err := http.DefaultClient.Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 from relay for disallowed port, got %d", resp3.StatusCode)
 	}
 }
 

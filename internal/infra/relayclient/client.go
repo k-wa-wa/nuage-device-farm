@@ -214,8 +214,21 @@ type WSStream struct {
 	reader io.Reader
 }
 
+const (
+	wsReadWait  = 60 * time.Second
+	wsWriteWait = 10 * time.Second
+)
+
 // NewWSStream は WebSocket バイナリストリームを生成する。
 func NewWSStream(conn *websocket.Conn) *WSStream {
+	_ = conn.SetReadDeadline(time.Now().Add(wsReadWait))
+	conn.SetPingHandler(func(appData string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(wsReadWait))
+		return conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(wsWriteWait))
+	})
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(wsReadWait))
+	})
 	return &WSStream{conn: conn}
 }
 
@@ -226,6 +239,7 @@ func (s *WSStream) Read(p []byte) (int, error) {
 			if err != nil {
 				return 0, err
 			}
+			_ = s.conn.SetReadDeadline(time.Now().Add(wsReadWait))
 			if msgType != websocket.BinaryMessage {
 				continue
 			}
@@ -246,6 +260,7 @@ func (s *WSStream) Read(p []byte) (int, error) {
 func (s *WSStream) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.conn.SetWriteDeadline(time.Now().Add(wsWriteWait))
 	if err := s.conn.WriteMessage(websocket.BinaryMessage, p); err != nil {
 		return 0, err
 	}

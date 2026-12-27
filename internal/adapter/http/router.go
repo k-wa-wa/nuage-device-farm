@@ -2,7 +2,9 @@ package httpadapter
 
 import (
 	"context"
+	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,6 +16,12 @@ import (
 
 	"github.com/k-wa-wa/nuage-device-farm/internal/domain"
 	"github.com/k-wa-wa/nuage-device-farm/internal/usecase"
+)
+
+const (
+	wsPingInterval = 20 * time.Second
+	wsPongWait     = 60 * time.Second
+	wsWriteWait    = 10 * time.Second
 )
 
 // ServerHandler は予約サーバーの HTTP / WebSocket ハンドラである。
@@ -38,24 +46,26 @@ func NewRouter(svc *usecase.Server, staticDir string) http.Handler {
 	mux.HandleFunc("GET /api/v1/policy", h.handlePolicy)
 	mux.HandleFunc("GET /api/v1/overview", h.handleOverview)
 
-	// デバイス管理（Web UI: ログインなし）
+	// デバイス管理（Web UI: ログインなし、CSRF 対策付き）
 	mux.HandleFunc("GET /api/v1/devices", h.handleListDevices)
-	mux.HandleFunc("POST /api/v1/devices", h.handleCreateDevice)
-	mux.HandleFunc("PUT /api/v1/devices/{id}", h.handleUpdateDevice)
-	mux.HandleFunc("DELETE /api/v1/devices/{id}", h.handleDeleteDevice)
-	mux.HandleFunc("POST /api/v1/devices/{id}/disable", h.handleSetDisabled(true))
-	mux.HandleFunc("POST /api/v1/devices/{id}/enable", h.handleSetDisabled(false))
-	mux.HandleFunc("POST /api/v1/devices/{id}/acknowledge", h.handleAcknowledge)
+	mux.HandleFunc("POST /api/v1/devices", h.withUIProtection(true, h.handleCreateDevice))
+	mux.HandleFunc("PUT /api/v1/devices/{id}", h.withUIProtection(true, h.handleUpdateDevice))
+	mux.HandleFunc("DELETE /api/v1/devices/{id}", h.withUIProtection(false, h.handleDeleteDevice))
+	mux.HandleFunc("POST /api/v1/devices/{id}/disable", h.withUIProtection(false, h.handleSetDisabled(true)))
+	mux.HandleFunc("POST /api/v1/devices/{id}/enable", h.withUIProtection(false, h.handleSetDisabled(false)))
+	mux.HandleFunc("POST /api/v1/devices/{id}/acknowledge", h.withUIProtection(false, h.handleAcknowledge))
 	mux.HandleFunc("GET /api/v1/discover", h.handleDiscover)
 
-	// 人間による予約（Web UI: ログインなし）
+	// 人間による予約・順番待ち管理（Web UI: ログインなし、CSRF 対策付き）
 	mux.HandleFunc("GET /api/v1/reservations", h.handleListReservations)
-	mux.HandleFunc("POST /api/v1/reservations", h.handleCreateReservation)
-	mux.HandleFunc("DELETE /api/v1/reservations/{id}", h.handleReleaseReservation)
-	mux.HandleFunc("POST /api/v1/reservations/{id}/release", h.handleReleaseReservation)
+	mux.HandleFunc("POST /api/v1/reservations", h.withUIProtection(true, h.handleCreateReservation))
+	mux.HandleFunc("DELETE /api/v1/reservations/{id}", h.withUIProtection(false, h.handleReleaseReservation))
+	mux.HandleFunc("POST /api/v1/reservations/{id}/release", h.withUIProtection(false, h.handleReleaseReservation))
+	mux.HandleFunc("DELETE /api/v1/admin/queue/{id}", h.withUIProtection(false, h.handleAdminCancelQueue))
 
 	// 機械向け（CLI: SPIFFE JWT-SVID 必須）
 	mux.HandleFunc("GET /api/v1/leases", h.handleListLeases)
+	mux.HandleFunc("GET /api/v1/leases/{id}", h.handleGetLease)
 	mux.HandleFunc("POST /api/v1/leases/acquire", h.handleAcquireLease)
 	mux.HandleFunc("POST /api/v1/leases/{id}/renew", h.handleRenewLease)
 	mux.HandleFunc("POST /api/v1/leases/{id}/release", h.handleReleaseLease)
@@ -69,6 +79,31 @@ func NewRouter(svc *usecase.Server, staticDir string) http.Handler {
 		mux.HandleFunc("GET /", h.handleStatic)
 	}
 	return mux
+}
+
+func (h *ServerHandler) withUIProtection(requireJSON bool, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if secFetch := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); strings.EqualFold(secFetch, "cross-site") {
+			writeJSON(w, http.StatusForbidden, errorResponse{Error: "他サイトからの操作は拒否された", Code: "csrf_rejected"})
+			return
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !strings.EqualFold(u.Host, r.Host) {
+				writeJSON(w, http.StatusForbidden, errorResponse{Error: "送信元が一致しないため操作を拒否した", Code: "csrf_rejected"})
+				return
+			}
+		}
+		if requireJSON {
+			ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+			mediaType, _, err := mime.ParseMediaType(ct)
+			if err != nil || mediaType != "application/json" {
+				writeJSON(w, http.StatusUnsupportedMediaType, errorResponse{Error: "Content-Type は application/json が必要である", Code: "invalid_content_type"})
+				return
+			}
+		}
+		next(w, r)
+	}
 }
 
 func (h *ServerHandler) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -329,6 +364,32 @@ func (h *ServerHandler) handleReleaseReservation(w http.ResponseWriter, r *http.
 	writeJSON(w, http.StatusOK, toReservationDTO(res))
 }
 
+func (h *ServerHandler) handleAdminCancelQueue(w http.ResponseWriter, r *http.Request) {
+	if err := h.svc.ForceCancelQueueEntry(r.Context(), r.PathValue("id")); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"cancelled": true})
+}
+
+func (h *ServerHandler) handleGetLease(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.authCaller(w, r)
+	if !ok {
+		return
+	}
+	secret := strings.TrimSpace(r.Header.Get("X-Lease-Secret"))
+	detail, err := h.svc.GetLeaseDetail(r.Context(), caller, r.PathValue("id"), secret)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"lease":         toLeaseDTO(detail.Lease),
+		"device":        toDeviceDTO(detail.Device),
+		"allowed_ports": detail.AllowedPorts,
+	})
+}
+
 func (h *ServerHandler) handleListLeases(w http.ResponseWriter, r *http.Request) {
 	list, err := h.svc.ListActiveLeases(r.Context())
 	if err != nil {
@@ -485,7 +546,15 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	remote, touch, _, err := h.svc.OpenForward(r.Context(), caller, leaseID, secret, port)
+	// 中継役への接続確立中に返却・失効が起きても確実に切断できるよう先に登録する
+	ctx, cancel := context.WithCancel(r.Context())
+	unregister := h.svc.RegisterForwardCancel(leaseID, cancel)
+	defer func() {
+		unregister()
+		cancel()
+	}()
+
+	remote, touch, err := h.svc.OpenForward(ctx, caller, leaseID, secret, port)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -496,21 +565,46 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 		_ = remote.Close()
 		return
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	unregister := h.svc.RegisterForwardCancel(leaseID, cancel)
 	defer func() {
-		unregister()
-		cancel()
 		_ = wsConn.Close()
 		_ = remote.Close()
 	}()
+	if ctx.Err() != nil {
+		return
+	}
+
+	wsConn.SetReadLimit(1 << 20)
+	_ = wsConn.SetReadDeadline(time.Now().Add(wsPongWait))
+	wsConn.SetPongHandler(func(string) error {
+		return wsConn.SetReadDeadline(time.Now().Add(wsPongWait))
+	})
 
 	var wsWriteMu sync.Mutex
 	go func() {
 		<-ctx.Done()
 		_ = wsConn.Close()
 		_ = remote.Close()
+	}()
+
+	// 無通信 SSH が途中のプロキシに切られないよう ping を送る
+	go func() {
+		ticker := time.NewTicker(wsPingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				wsWriteMu.Lock()
+				_ = wsConn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+				err := wsConn.WriteMessage(websocket.PingMessage, nil)
+				wsWriteMu.Unlock()
+				if err != nil {
+					cancel()
+					return
+				}
+			}
+		}
 	}()
 
 	done := make(chan struct{}, 2)
@@ -524,10 +618,7 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 				cancel()
 				return
 			}
-			if msgType != websocket.BinaryMessage {
-				continue
-			}
-			if len(data) == 0 {
+			if msgType != websocket.BinaryMessage || len(data) == 0 {
 				continue
 			}
 			touch()
@@ -547,6 +638,7 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 			if n > 0 {
 				touch()
 				wsWriteMu.Lock()
+				_ = wsConn.SetWriteDeadline(time.Now().Add(wsWriteWait))
 				writeErr := wsConn.WriteMessage(websocket.BinaryMessage, buf[:n])
 				wsWriteMu.Unlock()
 				if writeErr != nil {

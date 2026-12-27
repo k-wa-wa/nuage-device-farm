@@ -55,6 +55,7 @@ const (
 	QueueAssigned  QueueStatus = "assigned"
 	QueueClaimed   QueueStatus = "claimed"
 	QueueCancelled QueueStatus = "cancelled"
+	QueueExpired   QueueStatus = "expired"
 )
 
 // QueueEntry は空きが無いときの順番待ち記録である。
@@ -67,6 +68,8 @@ type QueueEntry struct {
 	QueueSecretHash  []byte
 	Status           QueueStatus
 	AssignedDeviceID *string
+	HeartbeatAt      time.Time
+	ClaimExpiresAt   *time.Time
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
 }

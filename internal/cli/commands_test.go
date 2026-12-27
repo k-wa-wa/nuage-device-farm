@@ -1,0 +1,239 @@
+package cli_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	httpadapter "github.com/k-wa-wa/nuage-device-farm/internal/adapter/http"
+	"github.com/k-wa-wa/nuage-device-farm/internal/cli"
+	"github.com/k-wa-wa/nuage-device-farm/internal/domain"
+	"github.com/k-wa-wa/nuage-device-farm/internal/infra/hub"
+	"github.com/k-wa-wa/nuage-device-farm/internal/infra/memory"
+	"github.com/k-wa-wa/nuage-device-farm/internal/usecase"
+)
+
+type staticVerifier struct{ sub string }
+
+func (v staticVerifier) Verify(context.Context, string) (string, error) { return v.sub, nil }
+
+type localEchoRelay struct{ port int }
+
+func (r localEchoRelay) CheckHealth(context.Context, string, string, string) (usecase.HealthCheckResult, error) {
+	return usecase.HealthCheckResult{Healthy: true, Message: "正常"}, nil
+}
+func (r localEchoRelay) Discover(context.Context, string) ([]domain.DiscoveredDevice, error) {
+	return nil, nil
+}
+func (r localEchoRelay) DialForward(context.Context, string, string, string, int) (io.ReadWriteCloser, error) {
+	c1, c2 := net.Pipe()
+	go func() {
+		defer c2.Close()
+		_, _ = io.Copy(c2, c2)
+	}()
+	return c1, nil
+}
+
+func setupCLIServer(t *testing.T) (serverURL string, jwtFile string, svc *usecase.Server, closeFn func()) {
+	t.Helper()
+	policy := domain.Policy{
+		AllowedSuffixes: []string{".local"},
+		AllowedCIDRs:    []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+		Networks: map[string]domain.NetworkPolicySpec{
+			"lan": {Name: "lan", MDNSScanCIDR: netip.MustParsePrefix("127.0.0.1/32")},
+		},
+		DeviceTypes: map[string]domain.DeviceTypePolicy{
+			"raspberry-pi-5": {
+				AllowedPorts: []int{22, 8787},
+				HealthChecks: []domain.HealthCheckSpec{{Type: domain.HealthCheckTCP, Port: 22}},
+			},
+		},
+	}
+	callers, err := domain.NewCallerAllowlist([]domain.CallerIdentity{
+		{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := memory.NewStore()
+	svc = usecase.NewServer(store, store.LeaseRepo(), store.ReservationRepo(), localEchoRelay{port: 22}, hub.New(), staticVerifier{sub: "spiffe://nuage/host/atelier/device-farm"}, usecase.ServerOptions{
+		Policy:  policy,
+		Callers: callers,
+		IdleTTL: 60 * time.Minute,
+	})
+	if _, err := svc.CreateDevice(context.Background(), usecase.DeviceInput{
+		Name: "pi-1", Hostname: "pi-1.local", DeviceType: "raspberry-pi-5", Tags: []string{"vertfx-pi"}, Network: "lan",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(httpadapter.NewRouter(svc, ""))
+	jwtPath := filepath.Join(t.TempDir(), "cli.jwt")
+	if err := os.WriteFile(jwtPath, []byte("header.payload.signature"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return srv.URL, jwtPath, svc, srv.Close
+}
+
+func TestCLIFlagsAfterPositionalArgsAndQueueCommands(t *testing.T) {
+	url, jwtFile, svc, closeFn := setupCLIServer(t)
+	defer closeFn()
+	ctx := context.Background()
+
+	// acquire
+	var out, errBuf bytes.Buffer
+	code := cli.Run(ctx, []string{"acquire", "--server", url, "--jwt-file", jwtFile, "--app", "vertfx", "--branch", "feat/cli", "--tag", "vertfx-pi", "--json"}, &out, &errBuf)
+	if code != cli.ExitOK {
+		t.Fatalf("acquire failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	var acq cli.AcquireResponse
+	if err := json.Unmarshal(out.Bytes(), &acq); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2 件目は順番待ち (exit 3)
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(ctx, []string{"acquire", "--server", url, "--jwt-file", jwtFile, "--app", "vertfx", "--branch", "feat/queued", "--tag", "vertfx-pi", "--json"}, &out, &errBuf)
+	if code != cli.ExitQueued {
+		t.Fatalf("expected ExitQueued (3), got %d stderr=%s", code, errBuf.String())
+	}
+	var qResp cli.AcquireResponse
+	if err := json.Unmarshal(out.Bytes(), &qResp); err != nil {
+		t.Fatal(err)
+	}
+
+	// renew <id> --secret ... (フラグを位置引数の後ろに置く)
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(ctx, []string{"renew", acq.Lease.ID, "--secret", acq.LeaseSecret, "--server", url, "--jwt-file", jwtFile, "--json"}, &out, &errBuf)
+	if code != cli.ExitOK {
+		t.Fatalf("renew with trailing flags failed: code=%d stderr=%s", code, errBuf.String())
+	}
+
+	// release <id> --secret ... (フラグを位置引数の後ろに置く)
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(ctx, []string{"release", acq.Lease.ID, "--secret", acq.LeaseSecret, "--server", url, "--jwt-file", jwtFile, "--json"}, &out, &errBuf)
+	if code != cli.ExitOK {
+		t.Fatalf("release with trailing flags failed: code=%d stderr=%s", code, errBuf.String())
+	}
+
+	// claim <queue_id> --secret ...
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(ctx, []string{"claim", qResp.Queue.ID, "--secret", qResp.QueueSecret, "--server", url, "--jwt-file", jwtFile, "--json"}, &out, &errBuf)
+	if code != cli.ExitOK {
+		t.Fatalf("claim failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	var claimed cli.AcquireResponse
+	if err := json.Unmarshal(out.Bytes(), &claimed); err != nil {
+		t.Fatal(err)
+	}
+
+	// 別の待ちを作って cancel <queue_id> --secret ...
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(ctx, []string{"acquire", "--server", url, "--jwt-file", jwtFile, "--app", "vertfx", "--branch", "feat/cancel", "--tag", "vertfx-pi", "--json"}, &out, &errBuf)
+	if code != cli.ExitQueued {
+		t.Fatalf("expected ExitQueued, got %d", code)
+	}
+	var qCancel cli.AcquireResponse
+	if err := json.Unmarshal(out.Bytes(), &qCancel); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(ctx, []string{"cancel", qCancel.Queue.ID, "--secret", qCancel.QueueSecret, "--server", url, "--jwt-file", jwtFile, "--json"}, &out, &errBuf)
+	if code != cli.ExitOK {
+		t.Fatalf("cancel failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	_, qList, err := svc.Overview(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(qList) != 0 {
+		t.Fatalf("expected empty queue after cancel, got %d", len(qList))
+	}
+
+	// forward 失敗時に終了コードを返し「転送開始」を出さない
+	freeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	freePort := freeLn.Addr().(*net.TCPAddr).Port
+	_ = freeLn.Close()
+	spec22 := "127.0.0.1:" + strconv.Itoa(freePort) + ":22"
+	spec9999 := "127.0.0.1:" + strconv.Itoa(freePort) + ":9999"
+
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(ctx, []string{"forward", claimed.Lease.ID, spec22, "--secret", "wrong-secret", "--server", url, "--jwt-file", jwtFile}, &out, &errBuf)
+	if code != cli.ExitAuth {
+		t.Fatalf("expected ExitAuth (4) for bad secret, got %d stderr=%s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "転送開始") {
+		t.Fatalf("forward must not print 転送開始 on auth error, got stdout=%s", out.String())
+	}
+
+	// forward が許可外ポートを拒否する
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(ctx, []string{"forward", claimed.Lease.ID, spec9999, "--secret", claimed.LeaseSecret, "--server", url, "--jwt-file", jwtFile}, &out, &errBuf)
+	if code != cli.ExitAuth {
+		t.Fatalf("expected ExitAuth (4) for disallowed port, got %d stderr=%s", code, errBuf.String())
+	}
+
+	// forward 中に貸出を返却すると非ゼロで終了する
+	out.Reset()
+	errBuf.Reset()
+	done := make(chan int, 1)
+	go func() {
+		done <- cli.Run(ctx, []string{"forward", claimed.Lease.ID, spec22, "--secret", claimed.LeaseSecret, "--server", url, "--jwt-file", jwtFile, "--poll", "50ms"}, &out, &errBuf)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	_ = cli.Run(ctx, []string{"release", claimed.Lease.ID, "--secret", claimed.LeaseSecret, "--server", url, "--jwt-file", jwtFile}, &bytes.Buffer{}, &bytes.Buffer{})
+	select {
+	case fc := <-done:
+		if fc == cli.ExitOK {
+			t.Fatalf("expected non-zero exit when lease released during forward, got %d stdout=%s", fc, out.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("forward did not exit after lease release")
+	}
+
+	// --wait 中のキャンセルで順番待ちが取り消される
+	_, _ = svc.AcquireLease(ctx, usecase.AcquireInput{
+		App: "vertfx", Branch: "holder", Tags: []string{"vertfx-pi"},
+		Caller: domain.CallerIdentity{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}},
+	})
+	wctx, wcancel := context.WithCancel(ctx)
+	waitDone := make(chan int, 1)
+	go func() {
+		waitDone <- cli.Run(wctx, []string{"acquire", "--server", url, "--jwt-file", jwtFile, "--app", "vertfx", "--branch", "waiter", "--tag", "vertfx-pi", "--wait", "--poll", "100ms"}, &bytes.Buffer{}, &bytes.Buffer{})
+	}()
+	time.Sleep(120 * time.Millisecond)
+	wcancel()
+	if wc := <-waitDone; wc != cli.ExitInterrupted {
+		t.Fatalf("expected ExitInterrupted (130), got %d", wc)
+	}
+	_, qAfter, err := svc.Overview(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(qAfter) != 0 {
+		t.Fatalf("expected waiter to be cancelled on context cancel, got %d entries", len(qAfter))
+	}
+	// unused import guard
+	_ = http.StatusOK
+}

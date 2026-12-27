@@ -14,7 +14,7 @@
 
 - `cmd/server` — 予約サーバー（Go + PostgreSQL）。API・WebSocket 中継・死活監視（30 秒ごと）・失効/予約管理を行う。
 - `cmd/relay` — `egress-gateway`（NixOS）で動く中継役。mDNS 直接問い合わせ・候補探索・ポリシー検証付き TCP ダイヤルを担う。
-- `cmd/dfarm` — 利用者向け CLI。`acquire` / `forward` / `renew` / `release` / `list` を提供する。
+- `cmd/dfarm` — 利用者向け CLI。`acquire` / `claim` / `cancel` / `forward` / `renew` / `release` / `list` を提供する。
 - `cmd/devstack` — 手元確認用コマンド。擬似デバイス（TCP エコー + 模擬 mDNS）・中継役・JWKS・予約サーバーをまとめて起動する。
 - `frontend/` — Web UI（React 19 + TypeScript + Vite + `@nuage/ui`、ダークテーマ専用・スマホ対応）。
 - `k8s/` — Kubernetes マニフェスト（`base` と `overlays/prod`）。
@@ -99,14 +99,14 @@ kustomize build k8s/overlays/prod | kubeconform -strict -summary
 - `SPIFFE_JWKS_URL`: SPIRE OIDC Discovery Provider の JWKS URL
 - `SPIFFE_JWT_AUDIENCE`: 受け側の期待 `aud`（本番例: `device-farm`）
 - `RELAY_JWT_FILE`: 中継役へ提示する JWT-SVID ファイルのパス（毎回読み込み）
-- 任意: `LISTEN_ADDR`（既定 `:8080`）、`LEASE_IDLE_TTL`（既定 `60m`）、`HEALTH_CHECK_INTERVAL`（既定 `30s`）、`RECONCILE_INTERVAL`（既定 `5s`）、`RELAY_URL_OVERRIDE`、`STATIC_DIR`
+- 任意: `LISTEN_ADDR`（既定 `:8080`）、`LEASE_IDLE_TTL`（既定 `60m`）、`QUEUE_WAIT_TTL`（既定 `5m`）、`QUEUE_CLAIM_TTL`（既定 `2m`）、`HEALTH_CHECK_INTERVAL`（既定 `30s`）、`RECONCILE_INTERVAL`（既定 `5s`）、`RELAY_URL_OVERRIDE`、`STATIC_DIR`
 
 ### 中継役（`cmd/relay`）
 
 - `POLICY_CONFIG_PATH`: `policy.yaml` のパス
 - `SPIFFE_JWKS_URL`: JWKS URL
 - `SPIFFE_JWT_AUDIENCE`: 中継役の期待 `aud`（本番例: `device-farm-relay`）
-- `ALLOWED_SERVER_SPIFFE_IDS`: カンマ区切りの許可サーバー SPIFFE ID（例: `spiffe://nuage/ns/nuage-device-farm/sa/server`）
+- `ALLOWED_SERVER_SPIFFE_IDS`: カンマ区切りの許可サーバー SPIFFE ID（例: `spiffe://nuage/ns/nuage-device-farm/sa/device-farm-server`）
 - `MDNS_SCAN_CIDR`: 5353/udp 一斉問い合わせの対象 CIDR（`allowed_cidrs` 内に収まる必要がある）
 - 任意: `LISTEN_ADDR`（既定 `:8090`）、`MDNS_PORT`（既定 `5353`）、`MDNS_TIMEOUT`（既定 `3s`）、`DIAL_TIMEOUT`（既定 `5s`）、`NETWORK_NAME`（既定 `lan`）
 
@@ -118,10 +118,10 @@ kustomize build k8s/overlays/prod | kubeconform -strict -summary
    - `manifests/apps/multi-repo-deploy.yaml` に `nuage-device-farm`（`k8s/overlays/prod`）を登録する。
    - Namespace `nuage-device-farm` に PostgreSQL 用の Secret `device-farm-postgres-secret`（キー: `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`）を SOPS 経由で用意する。
 2. **SPIRE の身元登録（`manifests/apps/spire/`）**
-   - 予約サーバー Pod 用 `ClusterSPIFFEID`: `spiffe://nuage/ns/nuage-device-farm/sa/server`（ServiceAccount `device-farm-server`）。`spiffe-helper` サイドカーが `aud: device-farm-relay` の JWT-SVID を `/run/spiffe/jwt/relay.jwt` へ書き出す。
+   - 予約サーバー Pod 用 `ClusterSPIFFEID`: `spiffe://nuage/ns/nuage-device-farm/sa/device-farm-server`（ServiceAccount `device-farm-server`）。`spiffe-helper` サイドカーが `aud: device-farm-relay` の JWT-SVID を `/run/spiffe/jwt/relay.jwt` へ書き出す。
    - CLI（`atelier`）用 `ClusterStaticEntry`: `spiffe://nuage/host/atelier/device-farm`（`spiffe-helper` が `aud: device-farm` の JWT-SVID を書き出す）。
 3. **`egress-gateway`（NixOS）への `relay` 配置と経路**
-   - `nuage-cluster/nix/flake.nix` の input に `nuage-device-farm` を追加し、`flake.nix` の `vendorHash` を実ハッシュへ更新した上で `packages.x86_64-linux.relay` を動かす systemd ユニットを追加する。
+   - `nuage-cluster/nix/flake.nix` の input に `nuage-device-farm` を追加し、`packages.x86_64-linux.relay` を動かす systemd ユニットを追加する。
    - `relay` は `192.168.1.0/24` 向けの 5353/udp と許可ポート（22, 8787）へだけ到達できればよい。
    - 予約サーバー（k8s）から `egress-gateway` の `relay_url`（`config/policy.yaml` と `k8s/base/policy.yaml` で一致させる）へ届く経路を開ける。
 4. **Ingress / アクセス制限**

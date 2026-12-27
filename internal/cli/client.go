@@ -187,13 +187,22 @@ type LeaseInfo struct {
 
 // QueueInfo は順番待ち情報である。
 type QueueInfo struct {
-	ID               string   `json:"id"`
-	App              string   `json:"app"`
-	Branch           string   `json:"branch"`
-	RequestedTags    []string `json:"requested_tags"`
-	Status           string   `json:"status"`
-	AssignedDeviceID *string  `json:"assigned_device_id,omitempty"`
-	Position         int      `json:"position,omitempty"`
+	ID               string     `json:"id"`
+	App              string     `json:"app"`
+	Branch           string     `json:"branch"`
+	RequestedTags    []string   `json:"requested_tags"`
+	Status           string     `json:"status"`
+	AssignedDeviceID *string    `json:"assigned_device_id,omitempty"`
+	Position         int        `json:"position,omitempty"`
+	HeartbeatAt      time.Time  `json:"heartbeat_at"`
+	ClaimExpiresAt   *time.Time `json:"claim_expires_at,omitempty"`
+}
+
+// LeaseDetailResponse は貸出詳細 API の応答である。
+type LeaseDetailResponse struct {
+	Lease        LeaseInfo  `json:"lease"`
+	Device       DeviceInfo `json:"device"`
+	AllowedPorts []int      `json:"allowed_ports"`
 }
 
 // OverviewResponse は list コマンド向けの一覧応答である。
@@ -240,6 +249,23 @@ func (c *Client) ClaimQueue(ctx context.Context, queueID, queueSecret string) (A
 	var out AcquireResponse
 	_, err := c.doJSON(ctx, http.MethodPost, "/api/v1/queue/"+url.PathEscape(queueID)+"/claim", true, map[string]string{
 		"X-Queue-Secret": queueSecret,
+	}, nil, &out)
+	return out, err
+}
+
+// CancelQueue は順番待ちを取り消す。
+func (c *Client) CancelQueue(ctx context.Context, queueID, queueSecret string) error {
+	_, err := c.doJSON(ctx, http.MethodDelete, "/api/v1/queue/"+url.PathEscape(queueID), true, map[string]string{
+		"X-Queue-Secret": queueSecret,
+	}, nil, nil)
+	return err
+}
+
+// GetLease は貸出の有効性・デバイス・許可ポートを取得する。
+func (c *Client) GetLease(ctx context.Context, leaseID, secret string) (LeaseDetailResponse, error) {
+	var out LeaseDetailResponse
+	_, err := c.doJSON(ctx, http.MethodGet, "/api/v1/leases/"+url.PathEscape(leaseID), true, map[string]string{
+		"X-Lease-Secret": secret,
 	}, nil, &out)
 	return out, err
 }
@@ -316,8 +342,22 @@ func (c *Client) DialForwardWS(ctx context.Context, leaseID, secret string, remo
 	return conn, nil
 }
 
+const (
+	wsReadWait  = 60 * time.Second
+	wsWriteWait = 10 * time.Second
+)
+
 // BridgeTCPAndWS はローカル TCP 接続と WebSocket 接続のバイト列を双方向に中継する。
 func BridgeTCPAndWS(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *websocket.Conn) error {
+	_ = wsConn.SetReadDeadline(time.Now().Add(wsReadWait))
+	wsConn.SetPingHandler(func(appData string) error {
+		_ = wsConn.SetReadDeadline(time.Now().Add(wsReadWait))
+		return wsConn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(wsWriteWait))
+	})
+	wsConn.SetPongHandler(func(string) error {
+		return wsConn.SetReadDeadline(time.Now().Add(wsReadWait))
+	})
+
 	bctx, cancel := context.WithCancel(ctx)
 	defer func() {
 		cancel()
@@ -340,6 +380,7 @@ func BridgeTCPAndWS(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *web
 			n, err := tcpConn.Read(buf)
 			if n > 0 {
 				wsWriteMu.Lock()
+				_ = wsConn.SetWriteDeadline(time.Now().Add(wsWriteWait))
 				werr := wsConn.WriteMessage(websocket.BinaryMessage, buf[:n])
 				wsWriteMu.Unlock()
 				if werr != nil {
@@ -365,6 +406,7 @@ func BridgeTCPAndWS(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *web
 				cancel()
 				return
 			}
+			_ = wsConn.SetReadDeadline(time.Now().Add(wsReadWait))
 			if msgType != websocket.BinaryMessage || len(data) == 0 {
 				continue
 			}

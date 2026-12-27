@@ -23,6 +23,8 @@ type ServerConfig struct {
 	RelayJWTFile      string
 	RelayURLOverride  string
 	LeaseIdleTTL      time.Duration
+	QueueWaitTTL      time.Duration
+	QueueClaimTTL     time.Duration
 	HealthInterval    time.Duration
 	ReconcileInterval time.Duration
 	StaticDir         string
@@ -59,6 +61,14 @@ func LoadServerConfig() (ServerConfig, error) {
 	if err != nil {
 		return ServerConfig{}, err
 	}
+	queueWaitTTL, err := parseDurationEnv("QUEUE_WAIT_TTL", 5*time.Minute)
+	if err != nil {
+		return ServerConfig{}, err
+	}
+	queueClaimTTL, err := parseDurationEnv("QUEUE_CLAIM_TTL", 2*time.Minute)
+	if err != nil {
+		return ServerConfig{}, err
+	}
 	healthInterval, err := parseDurationEnv("HEALTH_CHECK_INTERVAL", 30*time.Second)
 	if err != nil {
 		return ServerConfig{}, err
@@ -77,6 +87,8 @@ func LoadServerConfig() (ServerConfig, error) {
 		RelayJWTFile:      relayJWTFile,
 		RelayURLOverride:  strings.TrimSpace(os.Getenv("RELAY_URL_OVERRIDE")),
 		LeaseIdleTTL:      leaseTTL,
+		QueueWaitTTL:      queueWaitTTL,
+		QueueClaimTTL:     queueClaimTTL,
 		HealthInterval:    healthInterval,
 		ReconcileInterval: reconcileInterval,
 		StaticDir:         strings.TrimSpace(os.Getenv("STATIC_DIR")),

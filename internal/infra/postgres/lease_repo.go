@@ -48,7 +48,7 @@ func scanLease(row interface{ Scan(dest ...any) error }) (domain.Lease, error) {
 	return l, nil
 }
 
-const queueColumns = `id, app, branch, requested_tags, caller_spiffe_id, queue_secret_hash, status, assigned_device_id, created_at, updated_at`
+const queueColumns = `id, app, branch, requested_tags, caller_spiffe_id, queue_secret_hash, status, assigned_device_id, heartbeat_at, claim_expires_at, created_at, updated_at`
 
 func scanQueueEntry(row interface{ Scan(dest ...any) error }) (domain.QueueEntry, error) {
 	var (
@@ -58,7 +58,8 @@ func scanQueueEntry(row interface{ Scan(dest ...any) error }) (domain.QueueEntry
 	err := row.Scan(
 		&q.ID, &q.App, &q.Branch, &q.RequestedTags,
 		&q.CallerSPIFFEID, &q.QueueSecretHash, &status,
-		&q.AssignedDeviceID, &q.CreatedAt, &q.UpdatedAt,
+		&q.AssignedDeviceID, &q.HeartbeatAt, &q.ClaimExpiresAt,
+		&q.CreatedAt, &q.UpdatedAt,
 	)
 	if err != nil {
 		return domain.QueueEntry{}, err
@@ -68,6 +69,117 @@ func scanQueueEntry(row interface{ Scan(dest ...any) error }) (domain.QueueEntry
 		q.RequestedTags = []string{}
 	}
 	return q, nil
+}
+
+func hasActiveLeaseTx(ctx context.Context, tx pgx.Tx, deviceID string) (bool, error) {
+	var exists bool
+	err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM leases WHERE device_id = $1 AND status = 'active')
+	`, deviceID).Scan(&exists)
+	return exists, err
+}
+
+func hasActiveReservationTx(ctx context.Context, tx pgx.Tx, deviceID string, now time.Time) (bool, error) {
+	var exists bool
+	err := tx.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM reservations
+			WHERE device_id = $1 AND released_at IS NULL AND starts_at <= $2 AND (ends_at IS NULL OR ends_at > $2)
+		)
+	`, deviceID, now).Scan(&exists)
+	return exists, err
+}
+
+// tryLockAvailableDeviceTx は候補台を順番にロックし、ロック取得後に新しい文で
+// 貸出・予約・割当を確かめ直して空き台を 1 台返す。
+// PostgreSQL の READ COMMITTED では SKIP LOCKED と NOT EXISTS を 1 文に混ぜると
+// 文開始時点のスナップショットで判定されるため、必ずロック後に再確認する。
+func tryLockAvailableDeviceTx(ctx context.Context, tx pgx.Tx, requiredTags []string, now time.Time) (domain.Device, bool, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT d.id
+		FROM devices d
+		WHERE d.disabled = FALSE
+		  AND d.needs_attention = FALSE
+		  AND d.health_status = 'healthy'
+		  AND d.tags @> $1::text[]
+		ORDER BY (
+		    SELECT MIN(r2.starts_at) FROM reservations r2
+		    WHERE r2.device_id = d.id AND r2.released_at IS NULL AND r2.starts_at > $2
+		) DESC NULLS FIRST, d.name ASC, d.id ASC
+	`, requiredTags, now)
+	if err != nil {
+		return domain.Device{}, false, err
+	}
+	var candidateIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return domain.Device{}, false, err
+		}
+		candidateIDs = append(candidateIDs, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return domain.Device{}, false, err
+	}
+
+	for _, id := range candidateIDs {
+		dev, err := scanDevice(tx.QueryRow(ctx, `
+			SELECT `+deviceColumns+`
+			FROM devices
+			WHERE id = $1
+			  AND disabled = FALSE
+			  AND needs_attention = FALSE
+			  AND health_status = 'healthy'
+			  AND tags @> $2::text[]
+			FOR UPDATE SKIP LOCKED
+		`, id, requiredTags))
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return domain.Device{}, false, err
+		}
+
+		// ここから先は devices 行の排他ロック保持下で新しい文を実行し、最新コミット状態を読む
+		leased, err := hasActiveLeaseTx(ctx, tx, dev.ID)
+		if err != nil {
+			return domain.Device{}, false, err
+		}
+		if leased {
+			continue
+		}
+		reserved, err := hasActiveReservationTx(ctx, tx, dev.ID, now)
+		if err != nil {
+			return domain.Device{}, false, err
+		}
+		if reserved {
+			continue
+		}
+		// 期限切れの assigned 割当があればここで失効させて台を解放する
+		if _, err := tx.Exec(ctx, `
+			UPDATE wait_queue
+			SET status = 'expired', assigned_device_id = NULL, claim_expires_at = NULL, updated_at = $2
+			WHERE assigned_device_id = $1
+			  AND status = 'assigned'
+			  AND claim_expires_at IS NOT NULL
+			  AND claim_expires_at <= $2
+		`, dev.ID, now); err != nil {
+			return domain.Device{}, false, err
+		}
+		var assigned bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(SELECT 1 FROM wait_queue WHERE assigned_device_id = $1 AND status = 'assigned')
+		`, dev.ID).Scan(&assigned); err != nil {
+			return domain.Device{}, false, err
+		}
+		if assigned {
+			continue
+		}
+		return dev, true, nil
+	}
+	return domain.Device{}, false, nil
 }
 
 func nextReservationStartTx(ctx context.Context, tx pgx.Tx, deviceID string, now time.Time) (*time.Time, error) {
@@ -94,43 +206,12 @@ func (r *LeaseRepo) TryAcquire(ctx context.Context, in usecase.AcquireTxInput) (
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// 条件を満たす空き台を 1 台だけロックして取得する（競合時は SKIP LOCKED で別台へ）
-	row := tx.QueryRow(ctx, `
-		SELECT `+deviceColumns+`
-		FROM devices d
-		WHERE d.disabled = FALSE
-		  AND d.needs_attention = FALSE
-		  AND d.health_status = 'healthy'
-		  AND d.tags @> $1::text[]
-		  AND NOT EXISTS (
-		      SELECT 1 FROM leases l
-		      WHERE l.device_id = d.id AND l.status = 'active'
-		  )
-		  AND NOT EXISTS (
-		      SELECT 1 FROM reservations r
-		      WHERE r.device_id = d.id
-		        AND r.released_at IS NULL
-		        AND r.starts_at <= $2
-		        AND (r.ends_at IS NULL OR r.ends_at > $2)
-		  )
-		  AND NOT EXISTS (
-		      SELECT 1 FROM wait_queue q
-		      WHERE q.assigned_device_id = d.id AND q.status = 'assigned'
-		  )
-		ORDER BY (
-		    SELECT MIN(r2.starts_at) FROM reservations r2
-		    WHERE r2.device_id = d.id AND r2.released_at IS NULL AND r2.starts_at > $2
-		) DESC NULLS FIRST, d.name ASC
-		LIMIT 1
-		FOR UPDATE OF d SKIP LOCKED
-	`, in.RequestedTags, in.Now)
-
-	dev, err := scanDevice(row)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return usecase.AcquireTxResult{}, domain.ErrNoDeviceReady
-	}
+	dev, ok, err := tryLockAvailableDeviceTx(ctx, tx, in.RequestedTags, in.Now)
 	if err != nil {
 		return usecase.AcquireTxResult{}, err
+	}
+	if !ok {
+		return usecase.AcquireTxResult{}, domain.ErrNoDeviceReady
 	}
 
 	nextRes, err := nextReservationStartTx(ctx, tx, dev.ID, in.Now)
@@ -222,14 +303,8 @@ func (r *LeaseRepo) Renew(ctx context.Context, id string, now time.Time, idleTTL
 	if err != nil {
 		return domain.Lease{}, err
 	}
-	// 進行中予約がないかも確認
-	var activeRes bool
-	if err := tx.QueryRow(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM reservations
-			WHERE device_id = $1 AND released_at IS NULL AND starts_at <= $2 AND (ends_at IS NULL OR ends_at > $2)
-		)
-	`, l.DeviceID, now).Scan(&activeRes); err != nil {
+	activeRes, err := hasActiveReservationTx(ctx, tx, l.DeviceID, now)
+	if err != nil {
 		return domain.Lease{}, err
 	}
 	if activeRes {
@@ -437,8 +512,14 @@ func (r *LeaseRepo) ShortenActiveLeasesForReservation(ctx context.Context, devic
 	return nil, nil
 }
 
-func (r *LeaseRepo) EndActiveLeasesForDevice(ctx context.Context, deviceID string, status domain.LeaseStatus, reason domain.LeaseEndedReason, now time.Time) ([]usecase.EndedLeaseEvent, error) {
-	rows, err := r.pool.Query(ctx, `
+func (r *LeaseRepo) EndActiveLeasesForDevice(ctx context.Context, deviceID string, status domain.LeaseStatus, reason domain.LeaseEndedReason, now time.Time, markNeedsAttention bool, attentionReason string) ([]usecase.EndedLeaseEvent, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, `
 		UPDATE leases
 		SET status = $2, ended_reason = $3, ended_at = $4
 		WHERE device_id = $1 AND status = 'active'
@@ -447,11 +528,11 @@ func (r *LeaseRepo) EndActiveLeasesForDevice(ctx context.Context, deviceID strin
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var events []usecase.EndedLeaseEvent
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
+			rows.Close()
 			return nil, err
 		}
 		events = append(events, usecase.EndedLeaseEvent{
@@ -461,7 +542,23 @@ func (r *LeaseRepo) EndActiveLeasesForDevice(ctx context.Context, deviceID strin
 			Reason:   reason,
 		})
 	}
-	return events, rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if markNeedsAttention && len(events) > 0 {
+		if _, err := tx.Exec(ctx, `
+			UPDATE devices
+			SET needs_attention = TRUE, attention_reason = $2, updated_at = $3
+			WHERE id = $1
+		`, deviceID, attentionReason, now); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return events, nil
 }
 
 func (r *LeaseRepo) Enqueue(ctx context.Context, entry domain.QueueEntry) (domain.QueueEntry, int, error) {
@@ -471,13 +568,17 @@ func (r *LeaseRepo) Enqueue(ctx context.Context, entry domain.QueueEntry) (domai
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	hb := entry.HeartbeatAt
+	if hb.IsZero() {
+		hb = entry.CreatedAt
+	}
 	row := tx.QueryRow(ctx, `
 		INSERT INTO wait_queue (`+queueColumns+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,NULL,$8,$9)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,NULL,$8,NULL,$9,$10)
 		RETURNING `+queueColumns,
 		entry.ID, entry.App, entry.Branch, entry.RequestedTags,
 		entry.CallerSPIFFEID, entry.QueueSecretHash, string(domain.QueueWaiting),
-		entry.CreatedAt, entry.UpdatedAt,
+		hb, entry.CreatedAt, entry.UpdatedAt,
 	)
 	out, err := scanQueueEntry(row)
 	if err != nil {
@@ -504,12 +605,23 @@ func (r *LeaseRepo) GetQueueEntry(ctx context.Context, id string) (domain.QueueE
 	}
 	pos := 0
 	if q.Status == domain.QueueWaiting {
-		_ = r.pool.QueryRow(ctx, `
+		if err := r.pool.QueryRow(ctx, `
 			SELECT COUNT(*) FROM wait_queue
 			WHERE status = 'waiting' AND (created_at < $1 OR (created_at = $1 AND id <= $2))
-		`, q.CreatedAt, q.ID).Scan(&pos)
+		`, q.CreatedAt, q.ID).Scan(&pos); err != nil {
+			return domain.QueueEntry{}, 0, err
+		}
 	}
 	return q, pos, nil
+}
+
+func (r *LeaseRepo) TouchQueueHeartbeat(ctx context.Context, queueID string, now time.Time) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE wait_queue
+		SET heartbeat_at = $2, updated_at = $2
+		WHERE id = $1 AND status = 'waiting'
+	`, queueID, now)
+	return err
 }
 
 func (r *LeaseRepo) ListWaitingQueue(ctx context.Context) ([]domain.QueueEntry, error) {
@@ -533,17 +645,40 @@ func (r *LeaseRepo) ListWaitingQueue(ctx context.Context) ([]domain.QueueEntry, 
 	return out, rows.Err()
 }
 
-func (r *LeaseRepo) AssignWaitingQueue(ctx context.Context, now time.Time) error {
+func (r *LeaseRepo) AssignWaitingQueue(ctx context.Context, now time.Time, waitTTL, claimTTL time.Duration) error {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// 先に割り当て済みだが使えなくなった台（停止/要確認/予約開始）を待ちへ戻す
+	// 1. 生存確認が途絶えた waiting を失効させる
+	if waitTTL > 0 {
+		waitCutoff := now.Add(-waitTTL)
+		if _, err := tx.Exec(ctx, `
+			UPDATE wait_queue
+			SET status = 'expired', assigned_device_id = NULL, claim_expires_at = NULL, updated_at = $1
+			WHERE status = 'waiting' AND heartbeat_at <= $2
+		`, now, waitCutoff); err != nil {
+			return err
+		}
+	}
+
+	// 2. 受取期限切れの assigned を失効させて台を解放する
+	if _, err := tx.Exec(ctx, `
+		UPDATE wait_queue
+		SET status = 'expired', assigned_device_id = NULL, claim_expires_at = NULL, updated_at = $1
+		WHERE status = 'assigned'
+		  AND claim_expires_at IS NOT NULL
+		  AND claim_expires_at <= $1
+	`, now); err != nil {
+		return err
+	}
+
+	// 3. 割り当て済みだが使えなくなった台（削除/停止/要確認/予約開始）を待ちへ戻す
 	if _, err := tx.Exec(ctx, `
 		UPDATE wait_queue q
-		SET status = 'waiting', assigned_device_id = NULL, updated_at = $1
+		SET status = 'waiting', assigned_device_id = NULL, claim_expires_at = NULL, heartbeat_at = $1, updated_at = $1
 		WHERE q.status = 'assigned'
 		  AND (
 		      q.assigned_device_id IS NULL
@@ -583,34 +718,28 @@ func (r *LeaseRepo) AssignWaitingQueue(ctx context.Context, now time.Time) error
 		waiting = append(waiting, q)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
 
+	var claimExpiresAt *time.Time
+	if claimTTL > 0 {
+		t := now.Add(claimTTL)
+		claimExpiresAt = &t
+	}
 	for _, q := range waiting {
-		var devID string
-		err := tx.QueryRow(ctx, `
-			SELECT d.id FROM devices d
-			WHERE d.disabled = FALSE
-			  AND d.needs_attention = FALSE
-			  AND d.health_status = 'healthy'
-			  AND d.tags @> $1::text[]
-			  AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.device_id = d.id AND l.status = 'active')
-			  AND NOT EXISTS (
-			      SELECT 1 FROM reservations r
-			      WHERE r.device_id = d.id AND r.released_at IS NULL AND r.starts_at <= $2 AND (r.ends_at IS NULL OR r.ends_at > $2)
-			  )
-			  AND NOT EXISTS (SELECT 1 FROM wait_queue w WHERE w.assigned_device_id = d.id AND w.status = 'assigned')
-			ORDER BY d.name ASC
-			LIMIT 1
-			FOR UPDATE OF d SKIP LOCKED
-		`, q.RequestedTags, now).Scan(&devID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			continue
-		}
+		dev, ok, err := tryLockAvailableDeviceTx(ctx, tx, q.RequestedTags, now)
 		if err != nil {
 			return err
 		}
+		if !ok {
+			continue
+		}
 		if _, err := tx.Exec(ctx, `
-			UPDATE wait_queue SET status = 'assigned', assigned_device_id = $2, updated_at = $3 WHERE id = $1
-		`, q.ID, devID, now); err != nil {
+			UPDATE wait_queue
+			SET status = 'assigned', assigned_device_id = $2, claim_expires_at = $3, updated_at = $4
+			WHERE id = $1
+		`, q.ID, dev.ID, claimExpiresAt, now); err != nil {
 			return err
 		}
 	}
@@ -634,19 +763,48 @@ func (r *LeaseRepo) ClaimAssignedQueue(ctx context.Context, queueID string, expe
 	if q.Status != domain.QueueAssigned || q.AssignedDeviceID == nil {
 		return usecase.AcquireTxResult{}, fmt.Errorf("%w: まだ割り当てられていない", domain.ErrConflict)
 	}
+	if q.ClaimExpiresAt != nil && !q.ClaimExpiresAt.After(now) {
+		if _, err := tx.Exec(ctx, `
+			UPDATE wait_queue
+			SET status = 'expired', assigned_device_id = NULL, claim_expires_at = NULL, updated_at = $2
+			WHERE id = $1
+		`, queueID, now); err != nil {
+			return usecase.AcquireTxResult{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return usecase.AcquireTxResult{}, err
+		}
+		return usecase.AcquireTxResult{}, fmt.Errorf("%w: 受取期限が切れている", domain.ErrConflict)
+	}
 
 	dev, err := scanDevice(tx.QueryRow(ctx, `SELECT `+deviceColumns+` FROM devices WHERE id = $1 FOR UPDATE`, *q.AssignedDeviceID))
 	if err != nil {
 		return usecase.AcquireTxResult{}, mapPGError(err)
+	}
+	leased, err := hasActiveLeaseTx(ctx, tx, dev.ID)
+	if err != nil {
+		return usecase.AcquireTxResult{}, err
+	}
+	reserved, err := hasActiveReservationTx(ctx, tx, dev.ID, now)
+	if err != nil {
+		return usecase.AcquireTxResult{}, err
 	}
 	nextRes, err := nextReservationStartTx(ctx, tx, dev.ID, now)
 	if err != nil {
 		return usecase.AcquireTxResult{}, err
 	}
 	expiresAt := domain.ComputeLeaseExpiry(now, idleTTL, nextRes)
-	if !dev.CanAutoLease() || !expiresAt.After(now) {
-		_, _ = tx.Exec(ctx, `UPDATE wait_queue SET status = 'waiting', assigned_device_id = NULL, updated_at = $2 WHERE id = $1`, queueID, now)
-		_ = tx.Commit(ctx)
+	if !dev.CanAutoLease() || leased || reserved || !expiresAt.After(now) {
+		if _, err := tx.Exec(ctx, `
+			UPDATE wait_queue
+			SET status = 'waiting', assigned_device_id = NULL, claim_expires_at = NULL, heartbeat_at = $2, updated_at = $2
+			WHERE id = $1
+		`, queueID, now); err != nil {
+			return usecase.AcquireTxResult{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return usecase.AcquireTxResult{}, err
+		}
 		return usecase.AcquireTxResult{}, domain.ErrNoDeviceReady
 	}
 
@@ -661,7 +819,11 @@ func (r *LeaseRepo) ClaimAssignedQueue(ctx context.Context, queueID string, expe
 	if err != nil {
 		return usecase.AcquireTxResult{}, mapPGError(err)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE wait_queue SET status = 'claimed', updated_at = $2 WHERE id = $1`, queueID, now); err != nil {
+	if _, err := tx.Exec(ctx, `
+		UPDATE wait_queue
+		SET status = 'claimed', claim_expires_at = NULL, updated_at = $2
+		WHERE id = $1
+	`, queueID, now); err != nil {
 		return usecase.AcquireTxResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -685,9 +847,26 @@ func (r *LeaseRepo) CancelQueueEntry(ctx context.Context, queueID string, expect
 		return domain.ErrForbidden
 	}
 	if _, err := tx.Exec(ctx, `
-		UPDATE wait_queue SET status = 'cancelled', assigned_device_id = NULL, updated_at = $2 WHERE id = $1
+		UPDATE wait_queue
+		SET status = 'cancelled', assigned_device_id = NULL, claim_expires_at = NULL, updated_at = $2
+		WHERE id = $1
 	`, queueID, now); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func (r *LeaseRepo) ForceCancelQueueEntry(ctx context.Context, queueID string, now time.Time) error {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE wait_queue
+		SET status = 'cancelled', assigned_device_id = NULL, claim_expires_at = NULL, updated_at = $2
+		WHERE id = $1 AND status IN ('waiting', 'assigned')
+	`, queueID, now)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
 }

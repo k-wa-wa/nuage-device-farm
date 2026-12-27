@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Alert, Button, Modal, Segmented, SelectField, Stack, TextField } from '@nuage/ui'
+import { formatApiError } from '../api'
 import type { CreateReservationInput, DeviceView } from '../types'
 
 interface ReservationModalProps {
@@ -42,7 +43,16 @@ export function ReservationModal({
     setStartsAt(toLocalInputValue(now))
     setEndsAt(toLocalInputValue(end))
     setError(null)
-  }, [open, defaultDeviceId, devices])
+    // 定期再取得で devices 配列が新しくなるたびにフォーム入力を消さない
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, defaultDeviceId])
+
+  useEffect(() => {
+    if (!open || deviceId) return
+    if (devices[0]?.device.id) {
+      setDeviceId(defaultDeviceId || devices[0].device.id)
+    }
+  }, [open, deviceId, defaultDeviceId, devices])
 
   const handleSave = async () => {
     setError(null)
@@ -80,7 +90,7 @@ export function ReservationModal({
       await onSubmit(payload)
       onClose()
     } catch (err) {
-      setError(err instanceof Error ? err.message : '予約の作成に失敗しました。')
+      setError(formatApiError(err, '予約の作成に失敗しました。'))
     } finally {
       setSaving(false)
     }

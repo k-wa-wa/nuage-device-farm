@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/k-wa-wa/nuage-device-farm/internal/domain"
@@ -18,26 +20,32 @@ import (
 
 // ServerOptions は予約サーバーユースケースの設定である。
 type ServerOptions struct {
-	Policy       domain.Policy
-	Callers      domain.CallerAllowlist
-	IdleTTL      time.Duration
-	Now          func() time.Time
-	ActivityStep time.Duration
+	Policy        domain.Policy
+	Callers       domain.CallerAllowlist
+	IdleTTL       time.Duration
+	QueueWaitTTL  time.Duration
+	QueueClaimTTL time.Duration
+	Now           func() time.Time
+	ActivityStep  time.Duration
+	Logger        *slog.Logger
 }
 
 // Server は予約サーバーのアプリケーション操作をまとめた構造体である。
 type Server struct {
-	policy       domain.Policy
-	callers      domain.CallerAllowlist
-	devices      DeviceRepository
-	leases       LeaseRepository
-	reservations ReservationRepository
-	relay        RelayClient
-	hub          ForwardHub
-	verifier     TokenVerifier
-	idleTTL      time.Duration
-	activityStep time.Duration
-	now          func() time.Time
+	policy        domain.Policy
+	callers       domain.CallerAllowlist
+	devices       DeviceRepository
+	leases        LeaseRepository
+	reservations  ReservationRepository
+	relay         RelayClient
+	hub           ForwardHub
+	verifier      TokenVerifier
+	idleTTL       time.Duration
+	queueWaitTTL  time.Duration
+	queueClaimTTL time.Duration
+	activityStep  time.Duration
+	now           func() time.Time
+	logger        *slog.Logger
 }
 
 // NewServer は予約サーバーのユースケース層を生成する。
@@ -58,22 +66,49 @@ func NewServer(
 	if ttl <= 0 {
 		ttl = 60 * time.Minute
 	}
+	waitTTL := opts.QueueWaitTTL
+	if waitTTL <= 0 {
+		waitTTL = 5 * time.Minute
+	}
+	claimTTL := opts.QueueClaimTTL
+	if claimTTL <= 0 {
+		claimTTL = 2 * time.Minute
+	}
 	step := opts.ActivityStep
 	if step <= 0 {
 		step = 30 * time.Second
 	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &Server{
-		policy:       opts.Policy,
-		callers:      opts.Callers,
-		devices:      devices,
-		leases:       leases,
-		reservations: reservations,
-		relay:        relay,
-		hub:          hub,
-		verifier:     verifier,
-		idleTTL:      ttl,
-		activityStep: step,
-		now:          nowFn,
+		policy:        opts.Policy,
+		callers:       opts.Callers,
+		devices:       devices,
+		leases:        leases,
+		reservations:  reservations,
+		relay:         relay,
+		hub:           hub,
+		verifier:      verifier,
+		idleTTL:       ttl,
+		queueWaitTTL:  waitTTL,
+		queueClaimTTL: claimTTL,
+		activityStep:  step,
+		now:           nowFn,
+		logger:        logger,
+	}
+}
+
+func (s *Server) assignWaitingQueue(ctx context.Context, now time.Time) {
+	if err := s.leases.AssignWaitingQueue(ctx, now, s.queueWaitTTL, s.queueClaimTTL); err != nil {
+		s.logger.Error("順番待ちの割当に失敗した", "err", err)
+	}
+}
+
+func (s *Server) reconcileBestEffort(ctx context.Context) {
+	if _, err := s.Reconcile(ctx); err != nil {
+		s.logger.Error("貸出調整に失敗した", "err", err)
 	}
 }
 
@@ -229,12 +264,13 @@ func (s *Server) CreateDevice(ctx context.Context, in DeviceInput) (domain.Devic
 	// 登録時の接続確認。失敗してもエラーにはせず、結果だけを保存する。
 	checked := s.checkDeviceHealth(ctx, created)
 	if checked.HealthStatus == domain.HealthHealthy {
-		_ = s.leases.AssignWaitingQueue(ctx, s.now())
+		s.assignWaitingQueue(ctx, s.now())
 	}
 	return checked, nil
 }
 
 // UpdateDevice はデバイス情報を更新する。
+// 貸出中にホスト名・デバイスタイプ・所属ネットワークを変更することは拒む。
 func (s *Server) UpdateDevice(ctx context.Context, id string, in DeviceInput) (domain.Device, error) {
 	valid, err := s.validateDeviceInput(in)
 	if err != nil {
@@ -243,6 +279,18 @@ func (s *Server) UpdateDevice(ctx context.Context, id string, in DeviceInput) (d
 	cur, err := s.devices.GetByID(ctx, id)
 	if err != nil {
 		return domain.Device{}, err
+	}
+	connChanged := cur.Hostname != valid.Hostname || cur.DeviceType != valid.DeviceType || cur.Network != valid.Network
+	if connChanged {
+		activeLeases, err := s.leases.ListActive(ctx)
+		if err != nil {
+			return domain.Device{}, err
+		}
+		for _, l := range activeLeases {
+			if l.DeviceID == id {
+				return domain.Device{}, fmt.Errorf("%w: 貸出中のためホスト名・デバイスタイプ・所属ネットワークは変更できない", domain.ErrConflict)
+			}
+		}
 	}
 	cur.Name = valid.Name
 	cur.Hostname = valid.Hostname
@@ -291,7 +339,7 @@ func (s *Server) DeleteDevice(ctx context.Context, id string, force bool) (Delet
 	if (impact.ActiveLeases > 0 || impact.ActiveReservations > 0) && !force {
 		return impact, fmt.Errorf("%w: 貸出中(%d件)または予約あり(%d件)のため確認が必要である", domain.ErrConflict, impact.ActiveLeases, impact.ActiveReservations)
 	}
-	ended, err := s.leases.EndActiveLeasesForDevice(ctx, id, domain.LeasePreempted, domain.LeaseEndDeviceDeleted, now)
+	ended, err := s.leases.EndActiveLeasesForDevice(ctx, id, domain.LeasePreempted, domain.LeaseEndDeviceDeleted, now, false, "")
 	if err != nil {
 		return impact, err
 	}
@@ -305,6 +353,7 @@ func (s *Server) DeleteDevice(ctx context.Context, id string, force bool) (Delet
 }
 
 // SetDeviceDisabled は「貸出を止める / 再開する」を切り替える。
+// 貸出停止で進行中の貸出を切断した場合は、借り手の後始末が未確認のため「要確認」にする。
 func (s *Server) SetDeviceDisabled(ctx context.Context, id string, disabled bool) (domain.Device, error) {
 	now := s.now()
 	dev, err := s.devices.SetDisabled(ctx, id, disabled, now)
@@ -312,15 +361,27 @@ func (s *Server) SetDeviceDisabled(ctx context.Context, id string, disabled bool
 		return domain.Device{}, err
 	}
 	if disabled {
-		ended, err := s.leases.EndActiveLeasesForDevice(ctx, id, domain.LeasePreempted, domain.LeaseEndDeviceDisabled, now)
+		ended, err := s.leases.EndActiveLeasesForDevice(
+			ctx,
+			id,
+			domain.LeasePreempted,
+			domain.LeaseEndDeviceDisabled,
+			now,
+			true,
+			"貸出停止に伴い返却前に終了したため確認が必要",
+		)
 		if err != nil {
 			return domain.Device{}, err
 		}
 		for _, ev := range ended {
 			s.hub.Disconnect(ev.LeaseID)
 		}
+		if len(ended) > 0 {
+			dev.NeedsAttention = true
+			dev.AttentionReason = "貸出停止に伴い返却前に終了したため確認が必要"
+		}
 	} else {
-		_ = s.leases.AssignWaitingQueue(ctx, now)
+		s.assignWaitingQueue(ctx, now)
 	}
 	return dev, nil
 }
@@ -332,7 +393,7 @@ func (s *Server) AcknowledgeDevice(ctx context.Context, id string) (domain.Devic
 	if err != nil {
 		return domain.Device{}, err
 	}
-	_ = s.leases.AssignWaitingQueue(ctx, now)
+	s.assignWaitingQueue(ctx, now)
 	return dev, nil
 }
 
@@ -369,7 +430,9 @@ func (s *Server) checkDeviceHealth(ctx context.Context, dev domain.Device) domai
 		}
 		msg = res.Message
 	}
-	if updateErr := s.devices.UpdateHealth(ctx, dev.ID, status, errKind, msg, checkedAt); updateErr == nil {
+	if updateErr := s.devices.UpdateHealth(ctx, dev.ID, status, errKind, msg, checkedAt); updateErr != nil {
+		s.logger.Error("死活監視結果の保存に失敗した", "device_id", dev.ID, "err", updateErr)
+	} else {
 		dev.HealthStatus = status
 		dev.HealthErrorKind = errKind
 		dev.HealthMessage = msg
@@ -380,19 +443,39 @@ func (s *Server) checkDeviceHealth(ctx context.Context, dev domain.Device) domai
 	return dev
 }
 
-// RunHealthChecks は登録済みの全台に対して死活監視を実行する。
+// RunHealthChecks は登録済みの全台に対して死活監視を並列実行する。
 func (s *Server) RunHealthChecks(ctx context.Context) error {
 	devs, err := s.devices.List(ctx)
 	if err != nil {
 		return err
 	}
+	const maxConcurrency = 8
+	sem := make(chan struct{}, maxConcurrency)
+	var wg sync.WaitGroup
 	for _, d := range devs {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			break
 		}
-		s.checkDeviceHealth(ctx, d)
+		wg.Add(1)
+		go func(dev domain.Device) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			s.checkDeviceHealth(ctx, dev)
+		}(d)
 	}
-	_ = s.leases.AssignWaitingQueue(ctx, s.now())
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.leases.AssignWaitingQueue(ctx, s.now(), s.queueWaitTTL, s.queueClaimTTL); err != nil {
+		s.logger.Error("死活監視後の順番待ち割当に失敗した", "err", err)
+		return err
+	}
 	return nil
 }
 
@@ -406,7 +489,7 @@ func (s *Server) Reconcile(ctx context.Context) ([]EndedLeaseEvent, error) {
 	for _, ev := range events {
 		s.hub.Disconnect(ev.LeaseID)
 	}
-	if err := s.leases.AssignWaitingQueue(ctx, now); err != nil {
+	if err := s.leases.AssignWaitingQueue(ctx, now, s.queueWaitTTL, s.queueClaimTTL); err != nil {
 		return events, err
 	}
 	return events, nil
@@ -446,7 +529,7 @@ func (s *Server) AcquireLease(ctx context.Context, in AcquireInput) (AcquireOutp
 	now := s.now()
 
 	// 先に失効・予約開始を確定しておく
-	_, _ = s.Reconcile(ctx)
+	s.reconcileBestEffort(ctx)
 
 	secret, secretHash, err := generateSecret()
 	if err != nil {
@@ -485,6 +568,7 @@ func (s *Server) AcquireLease(ctx context.Context, in AcquireInput) (AcquireOutp
 		CallerSPIFFEID:  in.Caller.SPIFFEID,
 		QueueSecretHash: qHash,
 		Status:          domain.QueueWaiting,
+		HeartbeatAt:     now,
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	})
@@ -499,7 +583,7 @@ func (s *Server) AcquireLease(ctx context.Context, in AcquireInput) (AcquireOutp
 	}, nil
 }
 
-// GetQueueStatus は順番待ちエントリの状態を返す（秘密値必須）。
+// GetQueueStatus は順番待ちエントリの状態を返し、生存確認時刻を更新する（秘密値必須）。
 func (s *Server) GetQueueStatus(ctx context.Context, caller domain.CallerIdentity, queueID, queueSecret string) (domain.QueueEntry, int, error) {
 	q, pos, err := s.leases.GetQueueEntry(ctx, queueID)
 	if err != nil {
@@ -507,6 +591,14 @@ func (s *Server) GetQueueStatus(ctx context.Context, caller domain.CallerIdentit
 	}
 	if !verifySecret(q.QueueSecretHash, queueSecret) || !caller.AllowsApp(q.App) {
 		return domain.QueueEntry{}, 0, domain.ErrForbidden
+	}
+	now := s.now()
+	if q.Status == domain.QueueWaiting {
+		if err := s.leases.TouchQueueHeartbeat(ctx, queueID, now); err != nil {
+			s.logger.Error("順番待ちの生存確認更新に失敗した", "queue_id", queueID, "err", err)
+		} else {
+			q.HeartbeatAt = now
+		}
 	}
 	return q, pos, nil
 }
@@ -545,7 +637,50 @@ func (s *Server) CancelQueueEntry(ctx context.Context, caller domain.CallerIdent
 	if !caller.AllowsApp(q.App) {
 		return domain.ErrForbidden
 	}
-	return s.leases.CancelQueueEntry(ctx, queueID, hashSecret(queueSecret), s.now())
+	now := s.now()
+	if err := s.leases.CancelQueueEntry(ctx, queueID, hashSecret(queueSecret), now); err != nil {
+		return err
+	}
+	s.assignWaitingQueue(ctx, now)
+	return nil
+}
+
+// ForceCancelQueueEntry は管理画面から順番待ちを取り消す。
+func (s *Server) ForceCancelQueueEntry(ctx context.Context, queueID string) error {
+	now := s.now()
+	if err := s.leases.ForceCancelQueueEntry(ctx, queueID, now); err != nil {
+		return err
+	}
+	s.assignWaitingQueue(ctx, now)
+	return nil
+}
+
+// LeaseDetail は CLI の forward 事前検証・監視用の貸出情報である。
+type LeaseDetail struct {
+	Lease        domain.Lease
+	Device       domain.Device
+	AllowedPorts []int
+}
+
+// GetLeaseDetail は呼び出し元と秘密値を検証した上で貸出詳細を返す。
+func (s *Server) GetLeaseDetail(ctx context.Context, caller domain.CallerIdentity, leaseID, secret string) (LeaseDetail, error) {
+	lease, err := s.authorizeLease(ctx, caller, leaseID, secret)
+	if err != nil {
+		return LeaseDetail{}, err
+	}
+	dev, err := s.devices.GetByID(ctx, lease.DeviceID)
+	if err != nil {
+		return LeaseDetail{}, err
+	}
+	var allowed []int
+	if dt, ok := s.policy.DeviceTypes[dev.DeviceType]; ok {
+		allowed = append([]int(nil), dt.AllowedPorts...)
+	}
+	return LeaseDetail{
+		Lease:        lease,
+		Device:       dev,
+		AllowedPorts: allowed,
+	}, nil
 }
 
 func (s *Server) authorizeLease(ctx context.Context, caller domain.CallerIdentity, leaseID, secret string) (domain.Lease, error) {
@@ -570,7 +705,7 @@ func (s *Server) RenewLease(ctx context.Context, caller domain.CallerIdentity, l
 	now := s.now()
 	l, err := s.leases.Renew(ctx, leaseID, now, s.idleTTL)
 	if errors.Is(err, domain.ErrLeaseExpired) {
-		_, _ = s.Reconcile(ctx)
+		s.reconcileBestEffort(ctx)
 	}
 	return l, err
 }
@@ -586,7 +721,7 @@ func (s *Server) ReleaseLease(ctx context.Context, caller domain.CallerIdentity,
 		return domain.Lease{}, err
 	}
 	s.hub.Disconnect(leaseID)
-	_ = s.leases.AssignWaitingQueue(ctx, now)
+	s.assignWaitingQueue(ctx, now)
 	return l, nil
 }
 
@@ -596,54 +731,79 @@ func (s *Server) ListActiveLeases(ctx context.Context) ([]domain.Lease, error) {
 }
 
 // OpenForward は接続開始時に貸出・秘密値・許可ポートを検証し、中継役とのストリームを返す。
-// 接続確立後は JWT の 5 分失効では切らず、貸出終了（返却・失効・予約開始）で cancel を呼んで切断する。
+// 呼び出し側は OpenForward を呼ぶ前に RegisterForwardCancel を済ませること。
+// 接続確立後に貸出の有効性を再検証し、返却・失効・予約開始との競合による取りこぼしを防ぐ。
+// 接続確立後は JWT の 5 分失効では切らず、貸出終了で cancel を呼んで切断する。
 func (s *Server) OpenForward(
 	ctx context.Context,
 	caller domain.CallerIdentity,
 	leaseID string,
 	secret string,
 	port int,
-) (io.ReadWriteCloser, func(), func(), error) {
+) (io.ReadWriteCloser, func(), error) {
 	lease, err := s.authorizeLease(ctx, caller, leaseID, secret)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	now := s.now()
 	if !lease.IsValidAt(now) {
-		_, _ = s.Reconcile(ctx)
-		return nil, nil, nil, domain.ErrLeaseExpired
+		s.reconcileBestEffort(ctx)
+		return nil, nil, domain.ErrLeaseExpired
 	}
 	dev, err := s.devices.GetByID(ctx, lease.DeviceID)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	if dev.Disabled {
-		return nil, nil, nil, fmt.Errorf("%w: デバイスは貸出停止中である", domain.ErrConflict)
+		return nil, nil, fmt.Errorf("%w: デバイスは貸出停止中である", domain.ErrConflict)
 	}
 	if _, err := s.policy.ValidateTarget(dev.Hostname, dev.DeviceType, port); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
 	remote, err := s.relay.DialForward(ctx, dev.Network, dev.Hostname, dev.DeviceType, port)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
-	var lastTouch = now
+	// 中継接続の確立中に返却・失効・停止・設定変更が起きていないか確かめ直す。
+	if ctx.Err() != nil {
+		_ = remote.Close()
+		return nil, nil, domain.ErrLeaseExpired
+	}
+	recheck, err := s.leases.GetByID(ctx, leaseID)
+	if err != nil || !recheck.IsValidAt(s.now()) {
+		_ = remote.Close()
+		s.reconcileBestEffort(context.Background())
+		return nil, nil, domain.ErrLeaseExpired
+	}
+	recheckDev, err := s.devices.GetByID(ctx, recheck.DeviceID)
+	if err != nil || recheckDev.Disabled || recheckDev.Hostname != dev.Hostname || recheckDev.DeviceType != dev.DeviceType {
+		_ = remote.Close()
+		return nil, nil, fmt.Errorf("%w: デバイスの状態が変わったため接続できない", domain.ErrConflict)
+	}
+
+	var (
+		touchMu   sync.Mutex
+		touched   bool
+		lastTouch time.Time
+	)
 	touch := func() {
 		t := s.now()
-		if t.Sub(lastTouch) < s.activityStep {
+		touchMu.Lock()
+		if touched && t.Sub(lastTouch) < s.activityStep {
+			touchMu.Unlock()
 			return
 		}
+		touched = true
 		lastTouch = t
+		touchMu.Unlock()
 		if err := s.leases.TouchActivity(context.Background(), leaseID, t, s.idleTTL); err != nil {
 			s.hub.Disconnect(leaseID)
 		}
 	}
 
-	// 呼び出し側で cancel 可能なコンテキストを登録できるよう unregister クロージャを返す
-	unregister := func() {}
-	return remote, touch, unregister, nil
+	return remote, touch, nil
 }
 
 // RegisterForwardCancel は貸出 ID に紐づく中継キャンセル関数を ForwardHub へ登録する。
@@ -715,7 +875,7 @@ func (s *Server) CreateReservation(ctx context.Context, in ReservationInput) (do
 	for _, ev := range ended {
 		s.hub.Disconnect(ev.LeaseID)
 	}
-	_ = s.leases.AssignWaitingQueue(ctx, now)
+	s.assignWaitingQueue(ctx, now)
 	return created, nil
 }
 
@@ -726,7 +886,7 @@ func (s *Server) ReleaseReservation(ctx context.Context, id string) (domain.Rese
 	if err != nil {
 		return domain.Reservation{}, err
 	}
-	_ = s.leases.AssignWaitingQueue(ctx, now)
+	s.assignWaitingQueue(ctx, now)
 	return r, nil
 }
 

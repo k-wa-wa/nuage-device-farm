@@ -35,11 +35,14 @@ import {
 import {
   ApiError,
   acknowledgeDevice,
+  cancelQueueEntry,
   createDevice,
   createReservation,
   deleteDevice,
   fetchOverview,
   fetchPolicy,
+  formatApiError,
+  formatUiMessage,
   releaseReservation,
   setDeviceDisabled,
   updateDevice,
@@ -109,6 +112,7 @@ function DeviceFarmMain() {
     activeLeases: number
     activeReservations: number
   } | null>(null)
+  const [disableConfirm, setDisableConfirm] = useState<DeviceView | null>(null)
 
   const loadAll = useCallback(async (isInitial = false) => {
     if (isInitial) setLoading(true)
@@ -122,7 +126,7 @@ function DeviceFarmMain() {
       setPolicy(pol)
       setError(null)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '情報の取得に失敗しました。')
+      setError(formatApiError(err, '情報の取得に失敗しました。'))
     } finally {
       setLoading(false)
       setRefreshing(false)
@@ -178,13 +182,19 @@ function DeviceFarmMain() {
     await loadAll(false)
   }
 
-  const handleToggleDisabled = async (dev: Device) => {
+  const handleToggleDisabled = async (view: DeviceView, confirmed = false) => {
+    const dev = view.device
+    if (!dev.disabled && view.active_lease && !confirmed) {
+      setDisableConfirm(view)
+      return
+    }
     try {
       await setDeviceDisabled(dev.id, !dev.disabled)
+      setDisableConfirm(null)
       toast(dev.disabled ? '貸出を再開しました。' : '貸出を停止しました。', 'success')
       await loadAll(false)
     } catch (err) {
-      toast(err instanceof Error ? err.message : '操作に失敗しました。', 'warn')
+      toast(formatApiError(err, '操作に失敗しました。'), 'warn')
     }
   }
 
@@ -194,7 +204,17 @@ function DeviceFarmMain() {
       toast('「要確認」を解除しました。', 'success')
       await loadAll(false)
     } catch (err) {
-      toast(err instanceof Error ? err.message : '解除に失敗しました。', 'warn')
+      toast(formatApiError(err, '解除に失敗しました。'), 'warn')
+    }
+  }
+
+  const handleCancelQueue = async (id: string) => {
+    try {
+      await cancelQueueEntry(id)
+      toast('順番待ちを取り消しました。', 'success')
+      await loadAll(false)
+    } catch (err) {
+      toast(formatApiError(err, '取消に失敗しました。'), 'warn')
     }
   }
 
@@ -213,7 +233,7 @@ function DeviceFarmMain() {
         })
         return
       }
-      toast(err instanceof Error ? err.message : '削除に失敗しました。', 'warn')
+      toast(formatApiError(err, '削除に失敗しました。'), 'warn')
     }
   }
 
@@ -223,7 +243,7 @@ function DeviceFarmMain() {
       toast('予約を終了しました。', 'success')
       await loadAll(false)
     } catch (err) {
-      toast(err instanceof Error ? err.message : '終了に失敗しました。', 'warn')
+      toast(formatApiError(err, '終了に失敗しました。'), 'warn')
     }
   }
 
@@ -285,7 +305,7 @@ function DeviceFarmMain() {
             </div>
           )}
 
-          {tab === 'devices' ? (
+          {overview === null ? null : tab === 'devices' ? (
             <Stack gap="lg">
               {devices.length === 0 ? (
                 <EmptyState>
@@ -304,7 +324,7 @@ function DeviceFarmMain() {
                       view={v}
                       onReserve={() => setReservationTargetId(v.device.id)}
                       onEdit={() => setDeviceModal({ mode: 'edit', device: v.device })}
-                      onToggleDisabled={() => void handleToggleDisabled(v.device)}
+                      onToggleDisabled={() => void handleToggleDisabled(v)}
                       onAcknowledge={() => void handleAcknowledge(v.device)}
                       onDelete={() => void handleDelete(v.device, false)}
                     />
@@ -324,6 +344,7 @@ function DeviceFarmMain() {
                           <TableHeaderCell>ブランチ</TableHeaderCell>
                           <TableHeaderCell>要求タグ</TableHeaderCell>
                           <TableHeaderCell>状態</TableHeaderCell>
+                          <TableHeaderCell>操作</TableHeaderCell>
                         </TableRow>
                       </TableHead>
                       <TableBody>
@@ -337,6 +358,15 @@ function DeviceFarmMain() {
                               <Chip tone={q.status === 'assigned' ? 'success' : 'accent'}>
                                 {q.status === 'assigned' ? '割当済み' : '待機中'}
                               </Chip>
+                            </TableCell>
+                            <TableCell>
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => void handleCancelQueue(q.id)}
+                              >
+                                取消
+                              </Button>
                             </TableCell>
                           </TableRow>
                         ))}
@@ -433,6 +463,33 @@ function DeviceFarmMain() {
         />
       )}
 
+      {disableConfirm && (
+        <Modal
+          open
+          onClose={() => setDisableConfirm(null)}
+          title="貸出を停止しますか？"
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setDisableConfirm(null)}>
+                キャンセル
+              </Button>
+              <Button
+                variant="danger"
+                onClick={() => void handleToggleDisabled(disableConfirm, true)}
+              >
+                切断して停止する
+              </Button>
+            </>
+          }
+        >
+          <Alert tone="warn">
+            <strong>{disableConfirm.device.name}</strong> は現在使用中です（
+            {disableConfirm.active_lease?.app} / {disableConfirm.active_lease?.branch}
+            ）。停止すると進行中の通信が切断され、この台は「要確認」になります。
+          </Alert>
+        </Modal>
+      )}
+
       {deleteConfirm && (
         <Modal
           open
@@ -507,14 +564,17 @@ function DeviceCard({
         {device.needs_attention && (
           <div className="df-detail-box df-detail-box-warn">
             <strong>要確認</strong>
-            <span>{device.attention_reason || '前回の貸出が正常に返却されていません。'}</span>
+            <span>
+              {formatUiMessage(device.attention_reason) ||
+                '前回の貸出が正常に返却されていません。'}
+            </span>
           </div>
         )}
 
         {device.health_status !== 'healthy' && (
           <div className="df-detail-box df-detail-box-warn">
             <strong>{healthErrorLabel(device.health_error_kind)}</strong>
-            {device.health_message && <span>{device.health_message}</span>}
+            {device.health_message && <span>{formatUiMessage(device.health_message)}</span>}
           </div>
         )}
 

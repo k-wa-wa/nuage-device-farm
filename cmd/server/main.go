@@ -70,9 +70,12 @@ func run(logger *slog.Logger) error {
 	verifier := spiffe.NewVerifier(cfg.SPIFFEJWKSURL, cfg.SPIFFEJWTAudience)
 
 	svc := usecase.NewServer(deviceRepo, leaseRepo, resRepo, relayClient, fwdHub, verifier, usecase.ServerOptions{
-		Policy:  policy,
-		Callers: callers,
-		IdleTTL: cfg.LeaseIdleTTL,
+		Policy:        policy,
+		Callers:       callers,
+		IdleTTL:       cfg.LeaseIdleTTL,
+		QueueWaitTTL:  cfg.QueueWaitTTL,
+		QueueClaimTTL: cfg.QueueClaimTTL,
+		Logger:        logger,
 	})
 
 	worker := batch.NewWorker(svc, cfg.HealthInterval, cfg.ReconcileInterval, logger)

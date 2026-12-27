@@ -9,11 +9,18 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/k-wa-wa/nuage-device-farm/internal/domain"
 	"github.com/k-wa-wa/nuage-device-farm/internal/usecase"
+)
+
+const (
+	wsPingInterval = 20 * time.Second
+	wsPongWait     = 60 * time.Second
+	wsWriteWait    = 10 * time.Second
 )
 
 // Handler は中継役（egress-gateway）の HTTP / WebSocket ハンドラである。
@@ -169,7 +176,33 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 		_ = tcpConn.Close()
 	}()
 
+	wsConn.SetReadLimit(1 << 20)
+	_ = wsConn.SetReadDeadline(time.Now().Add(wsPongWait))
+	wsConn.SetPongHandler(func(string) error {
+		return wsConn.SetReadDeadline(time.Now().Add(wsPongWait))
+	})
+
 	var wsWriteMu sync.Mutex
+	go func() {
+		ticker := time.NewTicker(wsPingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				wsWriteMu.Lock()
+				_ = wsConn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+				err := wsConn.WriteMessage(websocket.PingMessage, nil)
+				wsWriteMu.Unlock()
+				if err != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
 	done := make(chan struct{}, 2)
 
 	// サーバー(WS) -> デバイス(TCP)
@@ -199,6 +232,7 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 			n, readErr := tcpConn.Read(buf)
 			if n > 0 {
 				wsWriteMu.Lock()
+				_ = wsConn.SetWriteDeadline(time.Now().Add(wsWriteWait))
 				writeErr := wsConn.WriteMessage(websocket.BinaryMessage, buf[:n])
 				wsWriteMu.Unlock()
 				if writeErr != nil {

@@ -76,14 +76,16 @@ type LeaseRepository interface {
 	EndLease(ctx context.Context, id string, status domain.LeaseStatus, reason domain.LeaseEndedReason, now time.Time, markNeedsAttention bool, attentionReason string) (domain.Lease, error)
 	EndExpiredAndPreempted(ctx context.Context, now time.Time) ([]EndedLeaseEvent, error)
 	ShortenActiveLeasesForReservation(ctx context.Context, deviceID string, startsAt time.Time, now time.Time) ([]EndedLeaseEvent, error)
-	EndActiveLeasesForDevice(ctx context.Context, deviceID string, status domain.LeaseStatus, reason domain.LeaseEndedReason, now time.Time) ([]EndedLeaseEvent, error)
+	EndActiveLeasesForDevice(ctx context.Context, deviceID string, status domain.LeaseStatus, reason domain.LeaseEndedReason, now time.Time, markNeedsAttention bool, attentionReason string) ([]EndedLeaseEvent, error)
 
 	Enqueue(ctx context.Context, entry domain.QueueEntry) (domain.QueueEntry, int, error)
 	GetQueueEntry(ctx context.Context, id string) (domain.QueueEntry, int, error)
+	TouchQueueHeartbeat(ctx context.Context, queueID string, now time.Time) error
 	ListWaitingQueue(ctx context.Context) ([]domain.QueueEntry, error)
-	AssignWaitingQueue(ctx context.Context, now time.Time) error
+	AssignWaitingQueue(ctx context.Context, now time.Time, waitTTL, claimTTL time.Duration) error
 	ClaimAssignedQueue(ctx context.Context, queueID string, expectedSecretHash []byte, leaseID string, leaseSecretHash []byte, now time.Time, idleTTL time.Duration) (AcquireTxResult, error)
 	CancelQueueEntry(ctx context.Context, queueID string, expectedSecretHash []byte, now time.Time) error
+	ForceCancelQueueEntry(ctx context.Context, queueID string, now time.Time) error
 }
 
 // EndedLeaseEvent は終了した貸出（通信切断対象）である。
