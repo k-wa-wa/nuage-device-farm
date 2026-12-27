@@ -9,6 +9,7 @@ interface ReservationModalProps {
   devices: DeviceView[]
   suffixes?: string[]
   defaultDeviceId?: string
+  lockDevice?: boolean
   onClose: () => void
   onSubmit: (input: CreateReservationInput) => Promise<void>
 }
@@ -23,6 +24,7 @@ export function ReservationModal({
   devices,
   suffixes,
   defaultDeviceId,
+  lockDevice = false,
   onClose,
   onSubmit,
 }: ReservationModalProps) {
@@ -122,9 +124,14 @@ export function ReservationModal({
     }
   }
 
-  const singleDevice = devices.length === 1 ? devices[0] : null
-  const singleLabel = singleDevice
-    ? formatDeviceOptionLabel(singleDevice.device.name, singleDevice.device.hostname, suffixes)
+  const lockedDevice = lockDevice
+    ? (devices.find((v) => v.device.id === (defaultDeviceId || deviceId)) ?? null)
+    : devices.length === 1
+      ? devices[0]
+      : null
+  const showDeviceSelect = !lockDevice && devices.length > 1
+  const targetLabel = lockedDevice
+    ? formatDeviceOptionLabel(lockedDevice.device.name, lockedDevice.device.hostname, suffixes)
     : null
 
   return (
@@ -132,7 +139,7 @@ export function ReservationModal({
       open={open}
       onClose={onClose}
       closeDisabled={saving}
-      title={singleLabel ? `${singleLabel} を予約` : 'デバイスを予約'}
+      title={targetLabel ? `${targetLabel} を予約` : 'デバイスを予約'}
       footer={
         <>
           <Button variant="secondary" onClick={onClose} disabled={saving}>
@@ -147,7 +154,7 @@ export function ReservationModal({
       <Stack gap="md">
         {error && <Alert tone="warn">{error}</Alert>}
 
-        {devices.length > 1 && (
+        {showDeviceSelect && (
           <SelectField
             label="対象デバイス"
             value={deviceId}

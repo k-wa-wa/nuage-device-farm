@@ -115,6 +115,37 @@ export function validateHostLabel(raw: string): string | null {
 }
 
 /**
+ * ホスト名入力中の即時検証。
+ * 空欄はエラーにせず、末尾のハイフン（例: `vertfx-1` の入力途中）は送信時に検査する。
+ */
+export function validateHostLabelInput(raw: string): string | null {
+  const value = raw.trim().toLowerCase()
+  if (!value) {
+    return null
+  }
+  if (looksLikeIPv4(value) || looksLikeIPv6(value)) {
+    return 'IP アドレスは指定できません。'
+  }
+  if (/\s|[/:@?#]/.test(value)) {
+    return '使えない文字が含まれています。'
+  }
+  if (value.startsWith('.') || value.includes('..')) {
+    return '英小文字・数字・ハイフンで入力してください。'
+  }
+  const labels = value.split('.')
+  for (const label of labels) {
+    if (!label) continue
+    if (label.startsWith('-')) {
+      return '英小文字・数字・ハイフンで入力してください。'
+    }
+    if (!/^[a-z0-9-]+$/.test(label)) {
+      return '英小文字・数字・ハイフンで入力してください。'
+    }
+  }
+  return null
+}
+
+/**
  * タグ 1 件の正規化と簡易検証。
  */
 export function normalizeTag(raw: string): string {

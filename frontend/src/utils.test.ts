@@ -8,6 +8,7 @@ import {
   splitHostname,
   stripPastedSuffix,
   validateHostLabel,
+  validateHostLabelInput,
   validateTag,
 } from './utils'
 
@@ -53,6 +54,24 @@ describe('validateHostLabel', () => {
     assert.equal(validateHostLabel('-bad'), '英小文字・数字・ハイフンで入力してください。')
     assert.equal(validateHostLabel('bad-'), '英小文字・数字・ハイフンで入力してください。')
     assert.equal(validateHostLabel('bad_name'), '英小文字・数字・ハイフンで入力してください。')
+  })
+})
+
+describe('validateHostLabelInput', () => {
+  it('空欄と入力途中の末尾ハイフンはエラーにしない', () => {
+    assert.equal(validateHostLabelInput(''), null)
+    assert.equal(validateHostLabelInput('   '), null)
+    assert.equal(validateHostLabelInput('vertfx-'), null)
+    assert.equal(validateHostLabelInput('vertfx-1'), null)
+  })
+
+  it('使えない文字・IP・先頭ハイフンは入力時点で拒む', () => {
+    assert.equal(validateHostLabelInput('192.168.1.125'), 'IP アドレスは指定できません。')
+    assert.equal(validateHostLabelInput('fe80::1'), 'IP アドレスは指定できません。')
+    assert.equal(validateHostLabelInput('bad name'), '使えない文字が含まれています。')
+    assert.equal(validateHostLabelInput('bad_name'), '英小文字・数字・ハイフンで入力してください。')
+    assert.equal(validateHostLabelInput('-bad'), '英小文字・数字・ハイフンで入力してください。')
+    assert.equal(validateHostLabelInput('あいう'), '英小文字・数字・ハイフンで入力してください。')
   })
 })
 

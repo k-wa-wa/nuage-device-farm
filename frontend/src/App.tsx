@@ -123,7 +123,10 @@ function DeviceFarmMain() {
     mode: 'create' | 'edit'
     device: Device | null
   } | null>(null)
-  const [reservationTargetId, setReservationTargetId] = useState<string | null>(null)
+  const [reservationModal, setReservationModal] = useState<{
+    deviceId: string
+    locked: boolean
+  } | null>(null)
   const [deleteConfirm, setDeleteConfirm] = useState<{
     device: Device
     activeLeases: number
@@ -466,7 +469,7 @@ function DeviceFarmMain() {
                       ackBusy={Boolean(busyKeys[`ack:${v.device.id}`])}
                       toggleBusy={Boolean(busyKeys[`toggle:${v.device.id}`])}
                       deleteBusy={Boolean(busyKeys[`delete:${v.device.id}`])}
-                      onReserve={() => setReservationTargetId(v.device.id)}
+                      onReserve={() => setReservationModal({ deviceId: v.device.id, locked: true })}
                       onEdit={() => setDeviceModal({ mode: 'edit', device: v.device })}
                       onToggleDisabled={() => void handleToggleDisabled(v)}
                       onAcknowledge={() => void handleAcknowledge(v.device)}
@@ -580,7 +583,9 @@ function DeviceFarmMain() {
                         <Button
                           variant="primary"
                           icon={<CalendarPlus size={16} />}
-                          onClick={() => setReservationTargetId(devices[0]?.device.id ?? '')}
+                          onClick={() =>
+                            setReservationModal({ deviceId: devices[0]?.device.id ?? '', locked: false })
+                          }
                         >
                           予約する
                         </Button>
@@ -597,7 +602,9 @@ function DeviceFarmMain() {
                       size="sm"
                       icon={<CalendarPlus size={16} />}
                       disabled={devices.length === 0}
-                      onClick={() => setReservationTargetId(devices[0]?.device.id ?? '')}
+                      onClick={() =>
+                        setReservationModal({ deviceId: devices[0]?.device.id ?? '', locked: false })
+                      }
                     >
                       予約する
                     </Button>
@@ -668,14 +675,15 @@ function DeviceFarmMain() {
         />
       )}
 
-      {reservationTargetId !== null && (
+      {reservationModal !== null && (
         <ReservationModal
-          key={reservationTargetId}
+          key={`${reservationModal.locked ? 'locked' : 'free'}:${reservationModal.deviceId}`}
           open
           devices={devices}
           suffixes={suffixes}
-          defaultDeviceId={reservationTargetId || undefined}
-          onClose={() => setReservationTargetId(null)}
+          defaultDeviceId={reservationModal.deviceId || undefined}
+          lockDevice={reservationModal.locked}
+          onClose={() => setReservationModal(null)}
           onSubmit={handleCreateReservation}
         />
       )}

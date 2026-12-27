@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ClipboardEvent, type KeyboardEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react'
 import { Check, Plus, Radar, X } from 'lucide-react'
 import { Alert, Button, Chip, Modal, SelectField, Stack } from '@nuage/ui'
 import { ApiError, discoverDevices, formatApiError } from '../api'
@@ -9,6 +9,7 @@ import {
   splitHostname,
   stripPastedSuffix,
   validateHostLabel,
+  validateHostLabelInput,
   validateTag,
 } from '../utils'
 
@@ -48,6 +49,8 @@ export function DeviceFormModal({
   const [tagError, setTagError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const hostComposingRef = useRef(false)
+  const tagComposingRef = useRef(false)
 
   const [discovering, setDiscovering] = useState(false)
   const [candidates, setCandidates] = useState<DiscoveredDevice[]>([])
@@ -90,12 +93,14 @@ export function DeviceFormModal({
     return existingTags.filter((t) => !selected.has(t))
   }, [existingTags, tags])
 
-  const handleHostChange = (raw: string) => {
+  const handleHostChange = (raw: string, isComposing: boolean) => {
+    if (isComposing) {
+      setHostLabel(raw)
+      return
+    }
     const next = stripPastedSuffix(raw, suffixes)
     setHostLabel(next)
-    if (hostError) {
-      setHostError(validateHostLabel(next))
-    }
+    setHostError(validateHostLabelInput(next))
   }
 
   const handleHostPaste = (e: ClipboardEvent<HTMLInputElement>) => {
@@ -105,10 +110,16 @@ export function DeviceFormModal({
     if (stripped !== pasted) {
       e.preventDefault()
       setHostLabel(stripped)
-      if (hostError) {
-        setHostError(validateHostLabel(stripped))
+      if (!hostComposingRef.current) {
+        setHostError(validateHostLabelInput(stripped))
       }
     }
+  }
+
+  const handleTagChange = (raw: string, isComposing: boolean) => {
+    setTagDraft(raw)
+    if (isComposing) return
+    setTagError(raw.trim() === '' ? null : validateTag(raw))
   }
 
   const addTag = (raw: string): boolean => {
@@ -130,7 +141,7 @@ export function DeviceFormModal({
   }
 
   const handleTagKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+    if (e.key === 'Enter' && !e.nativeEvent.isComposing && !tagComposingRef.current) {
       e.preventDefault()
       addTag(tagDraft)
     }
@@ -258,7 +269,18 @@ export function DeviceFormModal({
               className="df-suffix-input"
               placeholder="vertfx-1"
               value={hostLabel}
-              onChange={(e) => handleHostChange(e.target.value)}
+              onChange={(e) => {
+                const composing =
+                  (e.nativeEvent as InputEvent).isComposing || hostComposingRef.current
+                handleHostChange(e.target.value, composing)
+              }}
+              onCompositionStart={() => {
+                hostComposingRef.current = true
+              }}
+              onCompositionEnd={(e) => {
+                hostComposingRef.current = false
+                handleHostChange(e.currentTarget.value, false)
+              }}
               onPaste={handleHostPaste}
               autoCapitalize="none"
               autoCorrect="off"
@@ -370,8 +392,16 @@ export function DeviceFormModal({
                 placeholder="タグ名"
                 value={tagDraft}
                 onChange={(e) => {
-                  setTagDraft(e.target.value)
-                  if (tagError) setTagError(validateTag(e.target.value))
+                  const composing =
+                    (e.nativeEvent as InputEvent).isComposing || tagComposingRef.current
+                  handleTagChange(e.target.value, composing)
+                }}
+                onCompositionStart={() => {
+                  tagComposingRef.current = true
+                }}
+                onCompositionEnd={(e) => {
+                  tagComposingRef.current = false
+                  handleTagChange(e.currentTarget.value, false)
                 }}
                 onKeyDown={handleTagKeyDown}
                 autoCapitalize="none"
