@@ -1,0 +1,206 @@
+/* アプリ固有のレイアウト定義。色は必ず @nuage/ui のトークン変数経由で参照する。 */
+
+.df-mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.df-muted {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.df-warn-text {
+  color: var(--warn);
+  font-size: 12px;
+}
+
+.df-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.df-device-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 12px;
+}
+
+.df-card-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.df-card-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--fg);
+  margin: 0;
+}
+
+.df-card-sub {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+  word-break: break-all;
+}
+
+.df-tag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.df-detail-box {
+  background: var(--muted-subtle);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.df-detail-box-warn {
+  background: var(--warn-subtle);
+  border-color: var(--warn-border);
+}
+
+.df-detail-box-accent {
+  background: var(--accent-subtle);
+  border-color: var(--accent-border);
+}
+
+.df-detail-box-blocked {
+  background: var(--blocked-subtle);
+  border-color: var(--blocked-border);
+}
+
+.df-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.df-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.df-section-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--fg);
+  margin: 0;
+}
+
+.df-policy-note {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.df-candidate-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.df-candidate-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  text-align: left;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--fg);
+  cursor: pointer;
+  transition: transform var(--duration-press) var(--ease-snappy),
+    background var(--duration-press) var(--ease-snappy);
+}
+
+.df-candidate-item:active {
+  transform: scale(var(--scale-button-active));
+}
+
+@media (hover: hover) {
+  .df-candidate-item:hover {
+    background: var(--accent-subtle);
+    border-color: var(--accent-border);
+  }
+}
+
+.df-res-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.df-res-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  flex-wrap: wrap;
+}
+
+.df-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.df-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--card);
+}
+
+.df-input-datetime {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.df-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.df-native-input {
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans);
+  font-size: 14px;
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+  .df-native-input {
+    font-size: 16px;
+  }
+}

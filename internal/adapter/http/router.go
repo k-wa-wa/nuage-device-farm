@@ -1,0 +1,583 @@
+package httpadapter
+
+import (
+	"context"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/k-wa-wa/nuage-device-farm/internal/domain"
+	"github.com/k-wa-wa/nuage-device-farm/internal/usecase"
+)
+
+// ServerHandler は予約サーバーの HTTP / WebSocket ハンドラである。
+type ServerHandler struct {
+	svc       *usecase.Server
+	staticDir string
+	upgrader  websocket.Upgrader
+}
+
+// NewRouter は予約サーバーのルーティングを組み立てる。
+func NewRouter(svc *usecase.Server, staticDir string) http.Handler {
+	h := &ServerHandler{
+		svc:       svc,
+		staticDir: strings.TrimSpace(staticDir),
+		upgrader: websocket.Upgrader{
+			CheckOrigin: func(*http.Request) bool { return true },
+		},
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", h.handleHealth)
+	mux.HandleFunc("GET /api/v1/policy", h.handlePolicy)
+	mux.HandleFunc("GET /api/v1/overview", h.handleOverview)
+
+	// デバイス管理（Web UI: ログインなし）
+	mux.HandleFunc("GET /api/v1/devices", h.handleListDevices)
+	mux.HandleFunc("POST /api/v1/devices", h.handleCreateDevice)
+	mux.HandleFunc("PUT /api/v1/devices/{id}", h.handleUpdateDevice)
+	mux.HandleFunc("DELETE /api/v1/devices/{id}", h.handleDeleteDevice)
+	mux.HandleFunc("POST /api/v1/devices/{id}/disable", h.handleSetDisabled(true))
+	mux.HandleFunc("POST /api/v1/devices/{id}/enable", h.handleSetDisabled(false))
+	mux.HandleFunc("POST /api/v1/devices/{id}/acknowledge", h.handleAcknowledge)
+	mux.HandleFunc("GET /api/v1/discover", h.handleDiscover)
+
+	// 人間による予約（Web UI: ログインなし）
+	mux.HandleFunc("GET /api/v1/reservations", h.handleListReservations)
+	mux.HandleFunc("POST /api/v1/reservations", h.handleCreateReservation)
+	mux.HandleFunc("DELETE /api/v1/reservations/{id}", h.handleReleaseReservation)
+	mux.HandleFunc("POST /api/v1/reservations/{id}/release", h.handleReleaseReservation)
+
+	// 機械向け（CLI: SPIFFE JWT-SVID 必須）
+	mux.HandleFunc("GET /api/v1/leases", h.handleListLeases)
+	mux.HandleFunc("POST /api/v1/leases/acquire", h.handleAcquireLease)
+	mux.HandleFunc("POST /api/v1/leases/{id}/renew", h.handleRenewLease)
+	mux.HandleFunc("POST /api/v1/leases/{id}/release", h.handleReleaseLease)
+	mux.HandleFunc("GET /api/v1/leases/{id}/forward", h.handleForward)
+
+	mux.HandleFunc("GET /api/v1/queue/{id}", h.handleGetQueue)
+	mux.HandleFunc("POST /api/v1/queue/{id}/claim", h.handleClaimQueue)
+	mux.HandleFunc("DELETE /api/v1/queue/{id}", h.handleCancelQueue)
+
+	if h.staticDir != "" {
+		mux.HandleFunc("GET /", h.handleStatic)
+	}
+	return mux
+}
+
+func (h *ServerHandler) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (h *ServerHandler) handlePolicy(w http.ResponseWriter, _ *http.Request) {
+	p := h.svc.Policy()
+	type dtInfo struct {
+		AllowedPorts []int `json:"allowed_ports"`
+	}
+	dts := make(map[string]dtInfo, len(p.DeviceTypes))
+	for k, v := range p.DeviceTypes {
+		dts[k] = dtInfo{AllowedPorts: v.AllowedPorts}
+	}
+	cidrs := make([]string, 0, len(p.AllowedCIDRs))
+	for _, c := range p.AllowedCIDRs {
+		cidrs = append(cidrs, c.String())
+	}
+	nets := make([]string, 0, len(p.Networks))
+	for k := range p.Networks {
+		nets = append(nets, k)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"allowed_suffixes": p.AllowedSuffixes,
+		"allowed_cidrs":    cidrs,
+		"networks":         nets,
+		"device_types":     dts,
+	})
+}
+
+func (h *ServerHandler) handleOverview(w http.ResponseWriter, r *http.Request) {
+	views, queue, err := h.svc.Overview(r.Context())
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	outDevices := make([]DeviceViewDTO, 0, len(views))
+	for _, v := range views {
+		dto := DeviceViewDTO{
+			Device:       toDeviceDTO(v.Device),
+			State:        string(v.State),
+			Reservations: make([]ReservationDTO, 0, len(v.Reservations)),
+		}
+		if v.ActiveLease != nil {
+			l := toLeaseDTO(*v.ActiveLease)
+			dto.ActiveLease = &l
+		}
+		if v.ActiveReservation != nil {
+			res := toReservationDTO(*v.ActiveReservation)
+			dto.ActiveReservation = &res
+		}
+		for _, res := range v.Reservations {
+			dto.Reservations = append(dto.Reservations, toReservationDTO(res))
+		}
+		outDevices = append(outDevices, dto)
+	}
+	outQueue := make([]QueueDTO, 0, len(queue))
+	for i, q := range queue {
+		outQueue = append(outQueue, toQueueDTO(q, i+1))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"devices": outDevices,
+		"queue":   outQueue,
+	})
+}
+
+func (h *ServerHandler) handleListDevices(w http.ResponseWriter, r *http.Request) {
+	views, _, err := h.svc.Overview(r.Context())
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	out := make([]DeviceViewDTO, 0, len(views))
+	for _, v := range views {
+		dto := DeviceViewDTO{
+			Device:       toDeviceDTO(v.Device),
+			State:        string(v.State),
+			Reservations: make([]ReservationDTO, 0, len(v.Reservations)),
+		}
+		if v.ActiveLease != nil {
+			l := toLeaseDTO(*v.ActiveLease)
+			dto.ActiveLease = &l
+		}
+		if v.ActiveReservation != nil {
+			res := toReservationDTO(*v.ActiveReservation)
+			dto.ActiveReservation = &res
+		}
+		for _, res := range v.Reservations {
+			dto.Reservations = append(dto.Reservations, toReservationDTO(res))
+		}
+		out = append(out, dto)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": out})
+}
+
+type deviceRequest struct {
+	Name       string   `json:"name"`
+	Hostname   string   `json:"hostname"`
+	DeviceType string   `json:"device_type"`
+	Tags       []string `json:"tags"`
+	Network    string   `json:"network"`
+}
+
+func (h *ServerHandler) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
+	var req deviceRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "リクエスト JSON が不正である: " + err.Error(), Code: "invalid_json"})
+		return
+	}
+	dev, err := h.svc.CreateDevice(r.Context(), usecase.DeviceInput{
+		Name:       req.Name,
+		Hostname:   req.Hostname,
+		DeviceType: req.DeviceType,
+		Tags:       req.Tags,
+		Network:    req.Network,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, toDeviceDTO(dev))
+}
+
+func (h *ServerHandler) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
+	var req deviceRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "リクエスト JSON が不正である: " + err.Error(), Code: "invalid_json"})
+		return
+	}
+	dev, err := h.svc.UpdateDevice(r.Context(), r.PathValue("id"), usecase.DeviceInput{
+		Name:       req.Name,
+		Hostname:   req.Hostname,
+		DeviceType: req.DeviceType,
+		Tags:       req.Tags,
+		Network:    req.Network,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toDeviceDTO(dev))
+}
+
+func (h *ServerHandler) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
+	force := r.URL.Query().Get("force") == "true"
+	impact, err := h.svc.DeleteDevice(r.Context(), r.PathValue("id"), force)
+	if err != nil {
+		if impact.ActiveLeases > 0 || impact.ActiveReservations > 0 {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":               err.Error(),
+				"code":                "confirm_required",
+				"active_leases":       impact.ActiveLeases,
+				"active_reservations": impact.ActiveReservations,
+			})
+			return
+		}
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (h *ServerHandler) handleSetDisabled(disabled bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		dev, err := h.svc.SetDeviceDisabled(r.Context(), r.PathValue("id"), disabled)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, toDeviceDTO(dev))
+	}
+}
+
+func (h *ServerHandler) handleAcknowledge(w http.ResponseWriter, r *http.Request) {
+	dev, err := h.svc.AcknowledgeDevice(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toDeviceDTO(dev))
+}
+
+func (h *ServerHandler) handleDiscover(w http.ResponseWriter, r *http.Request) {
+	network := r.URL.Query().Get("network")
+	if network == "" {
+		for k := range h.svc.Policy().Networks {
+			network = k
+			break
+		}
+	}
+	found, err := h.svc.DiscoverDevices(r.Context(), network)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	type item struct {
+		Hostname string   `json:"hostname"`
+		Services []string `json:"services"`
+		Network  string   `json:"network"`
+	}
+	out := make([]item, 0, len(found))
+	for _, d := range found {
+		out = append(out, item{Hostname: d.Hostname, Services: d.Services, Network: d.Network})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": out})
+}
+
+func (h *ServerHandler) handleListReservations(w http.ResponseWriter, r *http.Request) {
+	list, err := h.svc.ListReservations(r.Context())
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	out := make([]ReservationDTO, 0, len(list))
+	for _, res := range list {
+		out = append(out, toReservationDTO(res))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reservations": out})
+}
+
+type createReservationRequest struct {
+	DeviceID   string     `json:"device_id"`
+	ReservedBy string     `json:"reserved_by"`
+	Note       string     `json:"note"`
+	Mode       string     `json:"mode"`
+	StartsAt   time.Time  `json:"starts_at"`
+	EndsAt     *time.Time `json:"ends_at"`
+}
+
+func (h *ServerHandler) handleCreateReservation(w http.ResponseWriter, r *http.Request) {
+	var req createReservationRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "リクエスト JSON が不正である: " + err.Error(), Code: "invalid_json"})
+		return
+	}
+	res, err := h.svc.CreateReservation(r.Context(), usecase.ReservationInput{
+		DeviceID:   req.DeviceID,
+		ReservedBy: req.ReservedBy,
+		Note:       req.Note,
+		Mode:       domain.ReservationMode(req.Mode),
+		StartsAt:   req.StartsAt,
+		EndsAt:     req.EndsAt,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, toReservationDTO(res))
+}
+
+func (h *ServerHandler) handleReleaseReservation(w http.ResponseWriter, r *http.Request) {
+	res, err := h.svc.ReleaseReservation(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toReservationDTO(res))
+}
+
+func (h *ServerHandler) handleListLeases(w http.ResponseWriter, r *http.Request) {
+	list, err := h.svc.ListActiveLeases(r.Context())
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	out := make([]LeaseDTO, 0, len(list))
+	for _, l := range list {
+		out = append(out, toLeaseDTO(l))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"leases": out})
+}
+
+func (h *ServerHandler) authCaller(w http.ResponseWriter, r *http.Request) (domain.CallerIdentity, bool) {
+	tok, err := extractBearer(r)
+	if err != nil {
+		writeDomainError(w, err)
+		return domain.CallerIdentity{}, false
+	}
+	caller, err := h.svc.Authenticate(r.Context(), tok)
+	if err != nil {
+		writeDomainError(w, err)
+		return domain.CallerIdentity{}, false
+	}
+	return caller, true
+}
+
+type acquireRequest struct {
+	App    string   `json:"app"`
+	Branch string   `json:"branch"`
+	Tags   []string `json:"tags"`
+}
+
+func (h *ServerHandler) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.authCaller(w, r)
+	if !ok {
+		return
+	}
+	var req acquireRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "リクエスト JSON が不正である: " + err.Error(), Code: "invalid_json"})
+		return
+	}
+	out, err := h.svc.AcquireLease(r.Context(), usecase.AcquireInput{
+		App:    req.App,
+		Branch: req.Branch,
+		Tags:   req.Tags,
+		Caller: caller,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if out.Queued {
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"status":       "queued",
+			"queue":        toQueueDTO(*out.QueueEntry, out.QueuePosition),
+			"queue_secret": out.QueueSecret,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":       "leased",
+		"lease":        toLeaseDTO(*out.Lease),
+		"device":       toDeviceDTO(*out.Device),
+		"lease_secret": out.LeaseSecret,
+	})
+}
+
+func (h *ServerHandler) handleRenewLease(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.authCaller(w, r)
+	if !ok {
+		return
+	}
+	secret := strings.TrimSpace(r.Header.Get("X-Lease-Secret"))
+	l, err := h.svc.RenewLease(r.Context(), caller, r.PathValue("id"), secret)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"lease": toLeaseDTO(l)})
+}
+
+func (h *ServerHandler) handleReleaseLease(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.authCaller(w, r)
+	if !ok {
+		return
+	}
+	secret := strings.TrimSpace(r.Header.Get("X-Lease-Secret"))
+	l, err := h.svc.ReleaseLease(r.Context(), caller, r.PathValue("id"), secret)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"lease": toLeaseDTO(l)})
+}
+
+func (h *ServerHandler) handleGetQueue(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.authCaller(w, r)
+	if !ok {
+		return
+	}
+	secret := strings.TrimSpace(r.Header.Get("X-Queue-Secret"))
+	q, pos, err := h.svc.GetQueueStatus(r.Context(), caller, r.PathValue("id"), secret)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"queue": toQueueDTO(q, pos)})
+}
+
+func (h *ServerHandler) handleClaimQueue(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.authCaller(w, r)
+	if !ok {
+		return
+	}
+	secret := strings.TrimSpace(r.Header.Get("X-Queue-Secret"))
+	out, err := h.svc.ClaimQueueEntry(r.Context(), caller, r.PathValue("id"), secret)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":       "leased",
+		"lease":        toLeaseDTO(*out.Lease),
+		"device":       toDeviceDTO(*out.Device),
+		"lease_secret": out.LeaseSecret,
+	})
+}
+
+func (h *ServerHandler) handleCancelQueue(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.authCaller(w, r)
+	if !ok {
+		return
+	}
+	secret := strings.TrimSpace(r.Header.Get("X-Queue-Secret"))
+	if err := h.svc.CancelQueueEntry(r.Context(), caller, r.PathValue("id"), secret); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"cancelled": true})
+}
+
+func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
+	caller, ok := h.authCaller(w, r)
+	if !ok {
+		return
+	}
+	leaseID := r.PathValue("id")
+	secret := strings.TrimSpace(r.Header.Get("X-Lease-Secret"))
+	port, err := strconv.Atoi(r.URL.Query().Get("port"))
+	if err != nil || port <= 0 || port > 65535 {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "port クエリが不正である", Code: "invalid_port"})
+		return
+	}
+
+	remote, touch, _, err := h.svc.OpenForward(r.Context(), caller, leaseID, secret, port)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	wsConn, err := h.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		_ = remote.Close()
+		return
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	unregister := h.svc.RegisterForwardCancel(leaseID, cancel)
+	defer func() {
+		unregister()
+		cancel()
+		_ = wsConn.Close()
+		_ = remote.Close()
+	}()
+
+	var wsWriteMu sync.Mutex
+	go func() {
+		<-ctx.Done()
+		_ = wsConn.Close()
+		_ = remote.Close()
+	}()
+
+	done := make(chan struct{}, 2)
+
+	// CLI(WS) -> 中継役(remote)
+	go func() {
+		defer func() { done <- struct{}{} }()
+		for {
+			msgType, data, readErr := wsConn.ReadMessage()
+			if readErr != nil {
+				cancel()
+				return
+			}
+			if msgType != websocket.BinaryMessage {
+				continue
+			}
+			if len(data) == 0 {
+				continue
+			}
+			touch()
+			if _, writeErr := remote.Write(data); writeErr != nil {
+				cancel()
+				return
+			}
+		}
+	}()
+
+	// 中継役(remote) -> CLI(WS)
+	go func() {
+		defer func() { done <- struct{}{} }()
+		buf := make([]byte, 32*1024)
+		for {
+			n, readErr := remote.Read(buf)
+			if n > 0 {
+				touch()
+				wsWriteMu.Lock()
+				writeErr := wsConn.WriteMessage(websocket.BinaryMessage, buf[:n])
+				wsWriteMu.Unlock()
+				if writeErr != nil {
+					cancel()
+					return
+				}
+			}
+			if readErr != nil {
+				cancel()
+				return
+			}
+		}
+	}()
+
+	<-done
+}
+
+func (h *ServerHandler) handleStatic(w http.ResponseWriter, r *http.Request) {
+	reqPath := filepath.Clean(r.URL.Path)
+	if strings.HasPrefix(reqPath, "/api/") {
+		writeJSON(w, http.StatusNotFound, errorResponse{Error: "not found", Code: "not_found"})
+		return
+	}
+	target := filepath.Join(h.staticDir, reqPath)
+	if !strings.HasPrefix(target, filepath.Clean(h.staticDir)) {
+		http.NotFound(w, r)
+		return
+	}
+	if info, err := os.Stat(target); err == nil && !info.IsDir() {
+		http.ServeFile(w, r, target)
+		return
+	}
+	http.ServeFile(w, r, filepath.Join(h.staticDir, "index.html"))
+}

@@ -1,0 +1,22 @@
+name: UI Validate
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/ui.yml"
+  pull_request:
+    paths:
+      - "frontend/**"
+      - ".github/workflows/ui.yml"
+
+jobs:
+  validate-ui:
+    uses: k-wa-wa/nuage-workspace/.github/workflows/ui-validate.yml@master
+    with:
+      target-dir: "frontend"
+      profile: "nuage"

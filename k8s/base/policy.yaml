@@ -1,0 +1,20 @@
+# config/policy.yaml と同一内容を保つ（テストで一致検証）
+allowed_suffixes:
+  - ".local"
+
+allowed_cidrs:
+  - "192.168.1.0/24"
+
+networks:
+  - name: "lan"
+    mdns_scan_cidr: "192.168.1.0/24"
+    relay_url: "http://egress-gateway.nuage.internal:8090"
+
+device_types:
+  raspberry-pi-5:
+    allowed_ports:
+      - 22
+      - 8787
+    health_checks:
+      - type: "tcp"
+        port: 22

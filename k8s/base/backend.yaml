@@ -1,0 +1,249 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: device-farm-server
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: device-farm-backend
+  annotations:
+    keel.sh/policy: force
+    keel.sh/trigger: poll
+    keel.sh/pollSchedule: "@every 2m"
+    keel.sh/monitorContainers: "^backend$"
+    keel.sh/matchTag: "true"
+    # ForwardHub が貸出ごとの進行中 WebSocket 接続を Pod 内メモリで保持するため 1 レプリカに固定する
+    nuage.io/ignore-ha: "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: device-farm-backend
+  template:
+    metadata:
+      labels:
+        app: device-farm-backend
+    spec:
+      serviceAccountName: device-farm-server
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: migrate
+          image: ghcr.io/k-wa-wa/nuage-device-farm-backend:latest
+          imagePullPolicy: Always
+          args: ["migrate"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: device-farm-postgres-secret
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: device-farm-postgres-secret
+                  key: POSTGRES_PASSWORD
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: device-farm-postgres-secret
+                  key: POSTGRES_DB
+            - name: POSTGRES_DSN
+              value: "postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@postgres:5432/$(POSTGRES_DB)?sslmode=disable&connect_timeout=3&application_name=device-farm-migrate"
+            - name: POLICY_CONFIG_PATH
+              value: "/etc/device-farm/policy.yaml"
+            - name: CALLERS_CONFIG_PATH
+              value: "/etc/device-farm/callers.yaml"
+            - name: SPIFFE_JWKS_URL
+              value: "http://spiffe-oidc-discovery-provider.spire.svc.cluster.local/keys"
+            - name: SPIFFE_JWT_AUDIENCE
+              value: "device-farm"
+            - name: RELAY_JWT_FILE
+              value: "/run/spiffe/jwt/relay.jwt"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/device-farm
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+      containers:
+        - name: backend
+          image: ghcr.io/k-wa-wa/nuage-device-farm-backend:latest
+          imagePullPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - containerPort: 8080
+          env:
+            - name: LISTEN_ADDR
+              value: ":8080"
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: device-farm-postgres-secret
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: device-farm-postgres-secret
+                  key: POSTGRES_PASSWORD
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: device-farm-postgres-secret
+                  key: POSTGRES_DB
+            - name: POSTGRES_DSN
+              value: "postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@postgres:5432/$(POSTGRES_DB)?sslmode=disable&connect_timeout=3&application_name=device-farm"
+            - name: POLICY_CONFIG_PATH
+              value: "/etc/device-farm/policy.yaml"
+            - name: CALLERS_CONFIG_PATH
+              value: "/etc/device-farm/callers.yaml"
+            - name: SPIFFE_JWKS_URL
+              value: "http://spiffe-oidc-discovery-provider.spire.svc.cluster.local/keys"
+            - name: SPIFFE_JWT_AUDIENCE
+              value: "device-farm"
+            - name: RELAY_JWT_FILE
+              value: "/run/spiffe/jwt/relay.jwt"
+            - name: LEASE_IDLE_TTL
+              value: "60m"
+            - name: HEALTH_CHECK_INTERVAL
+              value: "30s"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/device-farm
+              readOnly: true
+            - name: spiffe-jwt
+              mountPath: /run/spiffe/jwt
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+        - name: spiffe-helper
+          image: ghcr.io/spiffe/spiffe-helper:0.12.4
+          args: ["-config", "/etc/spiffe-helper/helper.conf"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - containerPort: 8081
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8081
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          volumeMounts:
+            - name: spiffe-helper-config
+              mountPath: /etc/spiffe-helper
+              readOnly: true
+            - name: spiffe-workload-api
+              mountPath: /spiffe-workload-api
+              readOnly: true
+            - name: spiffe-jwt
+              mountPath: /run/spiffe/jwt
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+      volumes:
+        - name: config
+          configMap:
+            name: device-farm-config
+        - name: spiffe-helper-config
+          configMap:
+            name: device-farm-spiffe-helper
+        - name: spiffe-jwt
+          emptyDir:
+            medium: Memory
+        - name: spiffe-workload-api
+          csi:
+            driver: csi.spiffe.io
+            readOnly: true
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: device-farm-backend
+spec:
+  selector:
+    app: device-farm-backend
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: device-farm-spiffe-helper
+data:
+  helper.conf: |
+    daemon_mode = true
+    agent_address = "/spiffe-workload-api/spire-agent.sock"
+    cert_dir = "/run/spiffe/jwt"
+    jwt_svid_file_mode = 0640
+    jwt_svids = [
+      {
+        jwt_audience = "device-farm-relay"
+        jwt_svid_file_name = "relay.jwt"
+      }
+    ]
+    health_checks {
+      listener_enabled = true
+      bind_port = "8081"
+      liveness_path = "/live"
+      readiness_path = "/ready"
+    }

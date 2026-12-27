@@ -1,0 +1,5 @@
+# config/callers.yaml と同一内容を保つ（テストで一致検証）
+callers:
+  - spiffe_id: "spiffe://nuage/host/atelier/device-farm"
+    allowed_apps:
+      - "vertfx"
