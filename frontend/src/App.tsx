@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   CalendarPlus,
   CheckCircle2,
@@ -107,8 +107,11 @@ function deleteConfirmText(name: string, activeLeases: number, activeReservation
   return `${name} には進行中の${parts.join('と')}があります。削除すると通信も切断されます。`
 }
 
+type LoadMode = 'initial' | 'manual' | 'background'
+
 function DeviceFarmMain() {
   const toast = useToast()
+  const policyRef = useRef<PolicyInfo | null>(null)
   const [policy, setPolicy] = useState<PolicyInfo | null>(null)
   const [overview, setOverview] = useState<OverviewResponse | null>(null)
   const [loading, setLoading] = useState(true)
@@ -127,33 +130,58 @@ function DeviceFarmMain() {
     activeReservations: number
   } | null>(null)
   const [disableConfirm, setDisableConfirm] = useState<DeviceView | null>(null)
+  const [reservationConfirm, setReservationConfirm] = useState<{
+    id: string
+    title: string
+    reservedBy: string
+    mode: 'window' | 'until_released'
+    periodText: string
+  } | null>(null)
+  const [queueConfirm, setQueueConfirm] = useState<{
+    id: string
+    app: string
+    branch: string
+  } | null>(null)
 
-  const loadAll = useCallback(
-    async (isInitial = false) => {
-      if (isInitial) setLoading(true)
-      else setRefreshing(true)
-      try {
-        const [ov, pol] = await Promise.all([
-          fetchOverview(),
-          policy ? Promise.resolve(policy) : fetchPolicy(),
-        ])
-        setOverview(ov)
-        setPolicy(pol)
-        setError(null)
-      } catch (err) {
-        setError(formatApiError(err, '情報の取得に失敗しました。'))
-      } finally {
-        setLoading(false)
-        setRefreshing(false)
+  const [busyKeys, setBusyKeys] = useState<Record<string, boolean>>({})
+
+  const setBusy = useCallback((key: string, busy: boolean) => {
+    setBusyKeys((prev) => {
+      if (busy) {
+        if (prev[key]) return prev
+        return { ...prev, [key]: true }
       }
-    },
-    [policy],
-  )
+      if (!prev[key]) return prev
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+  }, [])
+
+  const loadAll = useCallback(async (mode: LoadMode = 'background') => {
+    if (mode === 'initial') setLoading(true)
+    else if (mode === 'manual') setRefreshing(true)
+    try {
+      const [ov, pol] = await Promise.all([
+        fetchOverview(),
+        policyRef.current ? Promise.resolve(policyRef.current) : fetchPolicy(),
+      ])
+      policyRef.current = pol
+      setOverview(ov)
+      setPolicy(pol)
+      setError(null)
+    } catch (err) {
+      setError(formatApiError(err, '情報の取得に失敗しました。'))
+    } finally {
+      if (mode === 'initial') setLoading(false)
+      else if (mode === 'manual') setRefreshing(false)
+    }
+  }, [])
 
   useEffect(() => {
-    void loadAll(true)
+    void loadAll('initial')
     const timer = window.setInterval(() => {
-      void loadAll(false)
+      void loadAll('background')
     }, 10000)
     return () => window.clearInterval(timer)
   }, [loadAll])
@@ -174,10 +202,7 @@ function DeviceFarmMain() {
     return [...set].sort()
   }, [devices])
 
-  const registeredHostnames = useMemo(
-    () => devices.map((v) => v.device.hostname),
-    [devices],
-  )
+  const registeredHostnames = useMemo(() => devices.map((v) => v.device.hostname), [devices])
 
   const counts = useMemo(() => {
     const c: Record<DeviceState, number> = {
@@ -212,13 +237,13 @@ function DeviceFarmMain() {
       await createDevice(input)
       toast('登録しました。', 'success')
     }
-    await loadAll(false)
+    await loadAll('background')
   }
 
   const handleCreateReservation = async (input: CreateReservationInput) => {
     await createReservation(input)
     toast('予約しました。', 'success')
-    await loadAll(false)
+    await loadAll('background')
   }
 
   const handleToggleDisabled = async (view: DeviceView, confirmed = false) => {
@@ -227,42 +252,69 @@ function DeviceFarmMain() {
       setDisableConfirm(view)
       return
     }
+    const key = `toggle:${dev.id}`
+    if (busyKeys[key]) return
+    setBusy(key, true)
     try {
       await setDeviceDisabled(dev.id, !dev.disabled)
       setDisableConfirm(null)
       toast(dev.disabled ? '貸出を再開しました。' : '貸出を停止しました。', 'success')
-      await loadAll(false)
+      await loadAll('background')
     } catch (err) {
       toast(formatApiError(err, '操作に失敗しました。'), 'warn')
+    } finally {
+      setBusy(key, false)
     }
   }
 
   const handleAcknowledge = async (dev: Device) => {
+    const key = `ack:${dev.id}`
+    if (busyKeys[key]) return
+    setBusy(key, true)
     try {
       await acknowledgeDevice(dev.id)
       toast('要確認を解除しました。', 'success')
-      await loadAll(false)
+      await loadAll('background')
     } catch (err) {
       toast(formatApiError(err, '解除に失敗しました。'), 'warn')
+    } finally {
+      setBusy(key, false)
     }
   }
 
   const handleCancelQueue = async (id: string) => {
+    const key = `queue:${id}`
+    if (busyKeys[key]) return
+    setBusy(key, true)
     try {
       await cancelQueueEntry(id)
+      setQueueConfirm(null)
       toast('順番待ちを取り消しました。', 'success')
-      await loadAll(false)
+      await loadAll('background')
     } catch (err) {
       toast(formatApiError(err, '取消に失敗しました。'), 'warn')
+    } finally {
+      setBusy(key, false)
     }
   }
 
-  const handleDelete = async (dev: Device, force = false) => {
+  const openDeleteConfirm = (view: DeviceView) => {
+    setDeleteConfirm({
+      device: view.device,
+      activeLeases: view.active_lease ? 1 : 0,
+      activeReservations: view.reservations.length,
+    })
+  }
+
+  const handleDelete = async (dev: Device, force: boolean) => {
+    const key = `delete:${dev.id}`
+    if (busyKeys[key]) return
+    setBusy(key, true)
     try {
       await deleteDevice(dev.id, force)
       setDeleteConfirm(null)
       toast('削除しました。', 'success')
-      await loadAll(false)
+      await loadAll('background')
     } catch (err) {
       if (err instanceof ApiError && err.code === 'confirm_required') {
         setDeleteConfirm({
@@ -273,16 +325,24 @@ function DeviceFarmMain() {
         return
       }
       toast(formatApiError(err, '削除に失敗しました。'), 'warn')
+    } finally {
+      setBusy(key, false)
     }
   }
 
   const handleReleaseReservation = async (id: string) => {
+    const key = `res:${id}`
+    if (busyKeys[key]) return
+    setBusy(key, true)
     try {
       await releaseReservation(id)
+      setReservationConfirm(null)
       toast('予約を終了しました。', 'success')
-      await loadAll(false)
+      await loadAll('background')
     } catch (err) {
       toast(formatApiError(err, '終了に失敗しました。'), 'warn')
+    } finally {
+      setBusy(key, false)
     }
   }
 
@@ -304,6 +364,17 @@ function DeviceFarmMain() {
   const deleteHeading = deleteConfirm
     ? formatDeviceHeading(deleteConfirm.device.name, deleteConfirm.device.hostname, suffixes)
     : null
+  const deleteHasActive =
+    deleteConfirm !== null &&
+    (deleteConfirm.activeLeases > 0 || deleteConfirm.activeReservations > 0)
+  const deleteBusy = deleteConfirm ? Boolean(busyKeys[`delete:${deleteConfirm.device.id}`]) : false
+  const disableBusy = disableConfirm
+    ? Boolean(busyKeys[`toggle:${disableConfirm.device.id}`])
+    : false
+  const resConfirmBusy = reservationConfirm
+    ? Boolean(busyKeys[`res:${reservationConfirm.id}`])
+    : false
+  const queueConfirmBusy = queueConfirm ? Boolean(busyKeys[`queue:${queueConfirm.id}`]) : false
 
   return (
     <Page
@@ -316,7 +387,7 @@ function DeviceFarmMain() {
           <IconButton
             label="最新の状態に更新する"
             icon={<RefreshCw size={18} />}
-            onClick={() => void loadAll(false)}
+            onClick={() => void loadAll('manual')}
             loading={refreshing}
           />
           {devices.length > 0 && (
@@ -392,11 +463,14 @@ function DeviceFarmMain() {
                       suffixes={suffixes}
                       showDeviceType={showDeviceType}
                       showNetwork={showNetwork}
+                      ackBusy={Boolean(busyKeys[`ack:${v.device.id}`])}
+                      toggleBusy={Boolean(busyKeys[`toggle:${v.device.id}`])}
+                      deleteBusy={Boolean(busyKeys[`delete:${v.device.id}`])}
                       onReserve={() => setReservationTargetId(v.device.id)}
                       onEdit={() => setDeviceModal({ mode: 'edit', device: v.device })}
                       onToggleDisabled={() => void handleToggleDisabled(v)}
                       onAcknowledge={() => void handleAcknowledge(v.device)}
-                      onDelete={() => void handleDelete(v.device, false)}
+                      onDelete={() => openDeleteConfirm(v)}
                     />
                   ))}
                 </div>
@@ -445,8 +519,11 @@ function DeviceFarmMain() {
                                 label="順番待ちを取り消す"
                                 size="sm"
                                 className="df-muted-icon-btn"
+                                disabled={Boolean(busyKeys[`queue:${q.id}`])}
                                 icon={<X size={16} />}
-                                onClick={() => void handleCancelQueue(q.id)}
+                                onClick={() =>
+                                  setQueueConfirm({ id: q.id, app: q.app, branch: q.branch })
+                                }
                               />
                             </TableCell>
                           </TableRow>
@@ -480,8 +557,11 @@ function DeviceFarmMain() {
                         <IconButton
                           label="順番待ちを取り消す"
                           className="df-muted-icon-btn"
+                          disabled={Boolean(busyKeys[`queue:${q.id}`])}
                           icon={<X size={18} />}
-                          onClick={() => void handleCancelQueue(q.id)}
+                          onClick={() =>
+                            setQueueConfirm({ id: q.id, app: q.app, branch: q.branch })
+                          }
                         />
                       </div>
                     ))}
@@ -525,6 +605,10 @@ function DeviceFarmMain() {
                   <div className="df-res-list">
                     {allReservations.map((r) => {
                       const heading = formatDeviceHeading(r.deviceName, r.hostname, suffixes)
+                      const periodText = `${formatDateTime(r.starts_at)} 〜 ${
+                        r.mode === 'until_released' ? '返すまで' : formatDateTime(r.ends_at)
+                      }`
+                      const busy = Boolean(busyKeys[`res:${r.id}`])
                       return (
                         <div key={r.id} className="df-res-row">
                           <div className="df-res-body">
@@ -537,20 +621,25 @@ function DeviceFarmMain() {
                               {heading.subtitle && (
                                 <span className="df-mono df-muted">{heading.subtitle}</span>
                               )}
-                              <Chip tone="blocked">
-                                {r.mode === 'until_released' ? '返すまで' : '時間帯'}
-                              </Chip>
                             </div>
-                            <div className="df-muted df-tabular">
-                              {r.reserved_by} ／ {formatDateTime(r.starts_at)} 〜{' '}
-                              {r.mode === 'until_released' ? '返すまで' : formatDateTime(r.ends_at)}
+                            <div className="df-muted df-tabular df-res-meta">
+                              {r.reserved_by} ／ {periodText}
                             </div>
-                            {r.note && <div className="df-muted">{r.note}</div>}
+                            {r.note && <div className="df-muted df-res-note">{r.note}</div>}
                           </div>
                           <Button
                             variant="secondary"
                             size="sm"
-                            onClick={() => void handleReleaseReservation(r.id)}
+                            disabled={busy}
+                            onClick={() =>
+                              setReservationConfirm({
+                                id: r.id,
+                                title: heading.title,
+                                reservedBy: r.reserved_by,
+                                mode: r.mode,
+                                periodText,
+                              })
+                            }
                           >
                             {r.mode === 'until_released' ? '終了' : '取消'}
                           </Button>
@@ -595,14 +684,16 @@ function DeviceFarmMain() {
         <Modal
           open
           onClose={() => setDisableConfirm(null)}
+          closeDisabled={disableBusy}
           title="貸出を停止しますか？"
           footer={
             <>
-              <Button variant="secondary" onClick={() => setDisableConfirm(null)}>
+              <Button variant="secondary" disabled={disableBusy} onClick={() => setDisableConfirm(null)}>
                 キャンセル
               </Button>
               <Button
                 variant="danger"
+                loading={disableBusy}
                 onClick={() => void handleToggleDisabled(disableConfirm, true)}
               >
                 切断して停止する
@@ -611,9 +702,11 @@ function DeviceFarmMain() {
           }
         >
           <Alert tone="warn">
-            <strong>{disableHeading.title}</strong> は使用中です（
-            {disableConfirm.active_lease?.app} / {disableConfirm.active_lease?.branch}
-            ）。停止すると通信が切断され、要確認になります。
+            <span className="df-confirm-text">
+              <strong>{disableHeading.title}</strong> は使用中です（
+              {disableConfirm.active_lease?.app} / {disableConfirm.active_lease?.branch}
+              ）。停止すると通信が切断され、要確認になります。
+            </span>
           </Alert>
         </Modal>
       )}
@@ -622,28 +715,100 @@ function DeviceFarmMain() {
         <Modal
           open
           onClose={() => setDeleteConfirm(null)}
+          closeDisabled={deleteBusy}
           title="デバイスを削除しますか？"
           footer={
             <>
-              <Button variant="secondary" onClick={() => setDeleteConfirm(null)}>
+              <Button variant="secondary" disabled={deleteBusy} onClick={() => setDeleteConfirm(null)}>
                 キャンセル
               </Button>
               <Button
                 variant="danger"
-                onClick={() => void handleDelete(deleteConfirm.device, true)}
+                loading={deleteBusy}
+                onClick={() => void handleDelete(deleteConfirm.device, deleteHasActive)}
               >
-                切断して削除する
+                {deleteHasActive ? '切断して削除する' : '削除する'}
               </Button>
             </>
           }
         >
-          <Alert tone="warn">
-            {deleteConfirmText(
-              deleteHeading.title,
-              deleteConfirm.activeLeases,
-              deleteConfirm.activeReservations,
-            )}
+          <Alert tone={deleteHasActive ? 'warn' : 'neutral'}>
+            <span className="df-confirm-text">
+              {deleteConfirmText(
+                deleteHeading.title,
+                deleteConfirm.activeLeases,
+                deleteConfirm.activeReservations,
+              )}
+            </span>
           </Alert>
+        </Modal>
+      )}
+
+      {reservationConfirm && (
+        <Modal
+          open
+          onClose={() => setReservationConfirm(null)}
+          closeDisabled={resConfirmBusy}
+          title={
+            reservationConfirm.mode === 'until_released'
+              ? '予約を終了しますか？'
+              : '予約を取り消しますか？'
+          }
+          footer={
+            <>
+              <Button
+                variant="secondary"
+                disabled={resConfirmBusy}
+                onClick={() => setReservationConfirm(null)}
+              >
+                キャンセル
+              </Button>
+              <Button
+                variant="danger"
+                loading={resConfirmBusy}
+                onClick={() => void handleReleaseReservation(reservationConfirm.id)}
+              >
+                {reservationConfirm.mode === 'until_released' ? '終了する' : '取り消す'}
+              </Button>
+            </>
+          }
+        >
+          <div className="df-confirm-text df-muted df-tabular">
+            {reservationConfirm.title} ／ {reservationConfirm.reservedBy} ／{' '}
+            {reservationConfirm.periodText}
+          </div>
+        </Modal>
+      )}
+
+      {queueConfirm && (
+        <Modal
+          open
+          onClose={() => setQueueConfirm(null)}
+          closeDisabled={queueConfirmBusy}
+          title="順番待ちを取り消しますか？"
+          footer={
+            <>
+              <Button
+                variant="secondary"
+                disabled={queueConfirmBusy}
+                onClick={() => setQueueConfirm(null)}
+              >
+                キャンセル
+              </Button>
+              <Button
+                variant="danger"
+                loading={queueConfirmBusy}
+                onClick={() => void handleCancelQueue(queueConfirm.id)}
+              >
+                取り消す
+              </Button>
+            </>
+          }
+        >
+          <div className="df-confirm-text df-muted">
+            <strong>{queueConfirm.app}</strong> ·{' '}
+            <span className="df-mono">{queueConfirm.branch}</span>
+          </div>
         </Modal>
       )}
     </Page>
@@ -655,6 +820,9 @@ interface DeviceCardProps {
   suffixes?: string[]
   showDeviceType: boolean
   showNetwork: boolean
+  ackBusy: boolean
+  toggleBusy: boolean
+  deleteBusy: boolean
   onReserve: () => void
   onEdit: () => void
   onToggleDisabled: () => void
@@ -667,6 +835,9 @@ function DeviceCard({
   suffixes,
   showDeviceType,
   showNetwork,
+  ackBusy,
+  toggleBusy,
+  deleteBusy,
   onReserve,
   onEdit,
   onToggleDisabled,
@@ -680,6 +851,7 @@ function DeviceCard({
   const showHealthDetail =
     device.health_status !== 'healthy' &&
     device.health_error_kind !== 'dns_not_found' &&
+    device.health_error_kind !== 'relay_unavailable' &&
     Boolean(device.health_message) &&
     !/mDNS/i.test(device.health_message)
 
@@ -710,7 +882,6 @@ function DeviceCard({
 
         {device.needs_attention && (
           <div className="df-detail-strip df-detail-strip-warn">
-            <strong>要確認</strong>
             <span>
               {formatUiMessage(device.attention_reason) ||
                 '前回の貸出が正常に返却されていません。'}
@@ -744,17 +915,28 @@ function DeviceCard({
           </div>
         )}
 
-        <div className="df-actions">
+        <div className={`df-actions${device.needs_attention ? ' df-actions-wrap' : ''}`}>
           <div className="df-actions-primary">
             {device.needs_attention ? (
-              <Button
-                variant="primary"
-                size="sm"
-                icon={<CheckCircle2 size={15} />}
-                onClick={onAcknowledge}
-              >
-                確認済みにする
-              </Button>
+              <>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon={<CheckCircle2 size={15} />}
+                  loading={ackBusy}
+                  onClick={onAcknowledge}
+                >
+                  確認済みにする
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<CalendarPlus size={15} />}
+                  onClick={onReserve}
+                >
+                  予約
+                </Button>
+              </>
             ) : (
               <Button
                 variant="primary"
@@ -765,21 +947,12 @@ function DeviceCard({
                 予約する
               </Button>
             )}
-            {device.needs_attention && (
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<CalendarPlus size={15} />}
-                onClick={onReserve}
-              >
-                予約
-              </Button>
-            )}
           </div>
           <div className="df-actions-icons">
             <IconButton
               label={device.disabled ? '貸出を再開する' : '貸出を停止する'}
               className="df-muted-icon-btn"
+              loading={toggleBusy}
               icon={device.disabled ? <PlayCircle size={18} /> : <PauseCircle size={18} />}
               onClick={onToggleDisabled}
             />
@@ -792,6 +965,7 @@ function DeviceCard({
             <IconButton
               label="削除する"
               variant="danger"
+              disabled={deleteBusy}
               icon={<Trash2 size={17} />}
               onClick={onDelete}
             />

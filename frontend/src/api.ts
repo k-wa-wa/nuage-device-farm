@@ -30,14 +30,33 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     },
   })
   const text = await res.text()
-  const json = text ? (JSON.parse(text) as Record<string, unknown>) : {}
+  let json: Record<string, unknown> = {}
+  let parseFailed = false
+  if (text) {
+    try {
+      const parsed: unknown = JSON.parse(text)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        json = parsed as Record<string, unknown>
+      } else {
+        parseFailed = true
+      }
+    } catch {
+      parseFailed = true
+    }
+  }
   if (!res.ok) {
+    if (parseFailed) {
+      throw new ApiError(res.status, 'http_error', '')
+    }
     throw new ApiError(
       res.status,
-      typeof json.code === 'string' ? json.code : 'error',
-      typeof json.error === 'string' ? json.error : `エラーが発生しました (${res.status})`,
+      typeof json.code === 'string' ? json.code : 'http_error',
+      typeof json.error === 'string' ? json.error : '',
       json,
     )
+  }
+  if (parseFailed) {
+    throw new ApiError(res.status, 'invalid_response', '')
   }
   return json as T
 }
@@ -154,6 +173,13 @@ export function formatUiMessage(raw: string): string {
 export function formatApiError(err: unknown, fallback: string): string {
   if (err instanceof ApiError) {
     switch (err.code) {
+      case 'http_error':
+        if (err.status === 502 || err.status === 503 || err.status === 504) {
+          return 'サーバーに接続できませんでした。時間をおいて再度お試しください。'
+        }
+        return fallback
+      case 'invalid_response':
+        return fallback
       case 'invalid_content_type':
         return '送信形式が正しくありません。画面を再読み込みしてもう一度お試しください。'
       case 'csrf_rejected':
@@ -165,15 +191,15 @@ export function formatApiError(err: unknown, fallback: string): string {
       case 'policy_denied':
         return formatUiMessage(err.message) || '許可された範囲外のため登録・変更できません。'
       case 'conflict':
+        if (/重複|_key|duplicate/i.test(err.message)) {
+          return 'このホスト名は登録済みです。'
+        }
         return formatUiMessage(err.message) || '現在の状態と競合しています。最新の状態を確認してください。'
       case 'invalid_input':
         return formatUiMessage(err.message) || '入力内容を確認してください。'
       default:
         return formatUiMessage(err.message) || fallback
     }
-  }
-  if (err instanceof Error && err.message) {
-    return formatUiMessage(err.message)
   }
   return fallback
 }

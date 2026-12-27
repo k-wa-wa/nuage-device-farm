@@ -74,7 +74,11 @@ export function ReservationModal({
 
     let hasError = false
     if (!deviceId) {
-      setDeviceError('予約する台を選択してください。')
+      if (devices.length > 1) {
+        setDeviceError('予約する台を選択してください。')
+      } else {
+        setError('予約する台を選択してください。')
+      }
       hasError = true
     }
     if (!reservedBy.trim()) {
@@ -118,12 +122,17 @@ export function ReservationModal({
     }
   }
 
+  const singleDevice = devices.length === 1 ? devices[0] : null
+  const singleLabel = singleDevice
+    ? formatDeviceOptionLabel(singleDevice.device.name, singleDevice.device.hostname, suffixes)
+    : null
+
   return (
     <Modal
       open={open}
       onClose={onClose}
       closeDisabled={saving}
-      title="デバイスを予約"
+      title={singleLabel ? `${singleLabel} を予約` : 'デバイスを予約'}
       footer={
         <>
           <Button variant="secondary" onClick={onClose} disabled={saving}>
@@ -138,19 +147,21 @@ export function ReservationModal({
       <Stack gap="md">
         {error && <Alert tone="warn">{error}</Alert>}
 
-        <SelectField
-          label="対象デバイス"
-          value={deviceId}
-          error={deviceError}
-          onChange={(e) => {
-            setDeviceId(e.target.value)
-            if (deviceError) setDeviceError(null)
-          }}
-          options={devices.map((v) => ({
-            value: v.device.id,
-            label: formatDeviceOptionLabel(v.device.name, v.device.hostname, suffixes),
-          }))}
-        />
+        {devices.length > 1 && (
+          <SelectField
+            label="対象デバイス"
+            value={deviceId}
+            error={deviceError}
+            onChange={(e) => {
+              setDeviceId(e.target.value)
+              if (deviceError) setDeviceError(null)
+            }}
+            options={devices.map((v) => ({
+              value: v.device.id,
+              label: formatDeviceOptionLabel(v.device.name, v.device.hostname, suffixes),
+            }))}
+          />
+        )}
 
         <TextField
           label="予約者名"

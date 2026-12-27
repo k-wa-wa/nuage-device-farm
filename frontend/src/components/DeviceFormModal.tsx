@@ -280,6 +280,7 @@ export function DeviceFormModal({
             <Button
               variant="secondary"
               size="sm"
+              className="df-discover-btn"
               icon={<Radar size={16} />}
               onClick={() => void handleDiscover()}
               loading={discovering}
