@@ -848,12 +848,6 @@ function DeviceCard({
   const meta = STATE_META[state]
   const heading = formatDeviceHeading(device.name, device.hostname, suffixes)
   const hasAttributes = showDeviceType || showNetwork || device.tags.length > 0
-  const showHealthDetail =
-    device.health_status !== 'healthy' &&
-    device.health_error_kind !== 'dns_not_found' &&
-    device.health_error_kind !== 'relay_unavailable' &&
-    Boolean(device.health_message) &&
-    !/mDNS/i.test(device.health_message)
 
   return (
     <Card>
@@ -892,7 +886,6 @@ function DeviceCard({
         {device.health_status !== 'healthy' && (
           <div className="df-detail-strip df-detail-strip-warn">
             <strong>{healthErrorLabel(device.health_error_kind)}</strong>
-            {showHealthDetail && <span>{formatUiMessage(device.health_message)}</span>}
           </div>
         )}
 
