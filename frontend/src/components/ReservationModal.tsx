@@ -2,10 +2,12 @@ import { useEffect, useState } from 'react'
 import { Alert, Button, Modal, Segmented, SelectField, Stack, TextField } from '@nuage/ui'
 import { formatApiError } from '../api'
 import type { CreateReservationInput, DeviceView } from '../types'
+import { formatDeviceOptionLabel } from '../utils'
 
 interface ReservationModalProps {
   open: boolean
   devices: DeviceView[]
+  suffixes?: string[]
   defaultDeviceId?: string
   onClose: () => void
   onSubmit: (input: CreateReservationInput) => Promise<void>
@@ -19,6 +21,7 @@ function toLocalInputValue(d: Date): string {
 export function ReservationModal({
   open,
   devices,
+  suffixes,
   defaultDeviceId,
   onClose,
   onSubmit,
@@ -31,6 +34,10 @@ export function ReservationModal({
   const [endsAt, setEndsAt] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [deviceError, setDeviceError] = useState<string | null>(null)
+  const [reservedByError, setReservedByError] = useState<string | null>(null)
+  const [startsAtError, setStartsAtError] = useState<string | null>(null)
+  const [endsAtError, setEndsAtError] = useState<string | null>(null)
 
   useEffect(() => {
     if (!open) return
@@ -43,6 +50,10 @@ export function ReservationModal({
     setStartsAt(toLocalInputValue(now))
     setEndsAt(toLocalInputValue(end))
     setError(null)
+    setDeviceError(null)
+    setReservedByError(null)
+    setStartsAtError(null)
+    setEndsAtError(null)
     // 定期再取得で devices 配列が新しくなるたびにフォーム入力を消さない
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, defaultDeviceId])
@@ -56,19 +67,35 @@ export function ReservationModal({
 
   const handleSave = async () => {
     setError(null)
+    setDeviceError(null)
+    setReservedByError(null)
+    setStartsAtError(null)
+    setEndsAtError(null)
+
+    let hasError = false
     if (!deviceId) {
-      setError('予約する台を選択してください。')
-      return
+      setDeviceError('予約する台を選択してください。')
+      hasError = true
     }
     if (!reservedBy.trim()) {
-      setError('予約者名を入力してください。')
-      return
+      setReservedByError('予約者名を入力してください。')
+      hasError = true
     }
     const startDate = new Date(startsAt)
     if (Number.isNaN(startDate.getTime())) {
-      setError('開始時刻が正しくありません。')
-      return
+      setStartsAtError('開始時刻が正しくありません。')
+      hasError = true
     }
+    let endDate: Date | null = null
+    if (mode === 'window') {
+      endDate = new Date(endsAt)
+      if (Number.isNaN(endDate.getTime()) || (!Number.isNaN(startDate.getTime()) && endDate <= startDate)) {
+        setEndsAtError('終了時刻は開始時刻より後に設定してください。')
+        hasError = true
+      }
+    }
+    if (hasError) return
+
     const payload: CreateReservationInput = {
       device_id: deviceId,
       reserved_by: reservedBy.trim(),
@@ -76,12 +103,7 @@ export function ReservationModal({
       mode,
       starts_at: startDate.toISOString(),
     }
-    if (mode === 'window') {
-      const endDate = new Date(endsAt)
-      if (Number.isNaN(endDate.getTime()) || endDate <= startDate) {
-        setError('終了時刻は開始時刻より後に設定してください。')
-        return
-      }
+    if (mode === 'window' && endDate) {
       payload.ends_at = endDate.toISOString()
     }
 
@@ -101,7 +123,7 @@ export function ReservationModal({
       open={open}
       onClose={onClose}
       closeDisabled={saving}
-      title="デバイスを予約する"
+      title="デバイスを予約"
       footer={
         <>
           <Button variant="secondary" onClick={onClose} disabled={saving}>
@@ -119,68 +141,85 @@ export function ReservationModal({
         <SelectField
           label="対象デバイス"
           value={deviceId}
-          onChange={(e) => setDeviceId(e.target.value)}
+          error={deviceError}
+          onChange={(e) => {
+            setDeviceId(e.target.value)
+            if (deviceError) setDeviceError(null)
+          }}
           options={devices.map((v) => ({
             value: v.device.id,
-            label: `${v.device.name} (${v.device.hostname})`,
+            label: formatDeviceOptionLabel(v.device.name, v.device.hostname, suffixes),
           }))}
         />
 
         <TextField
           label="予約者名"
-          placeholder="例: k-wa-wa"
           value={reservedBy}
-          onChange={(e) => setReservedBy(e.target.value)}
+          error={reservedByError}
+          onChange={(e) => {
+            setReservedBy(e.target.value)
+            if (reservedByError) setReservedByError(null)
+          }}
         />
 
         <Segmented
-          label="予約の終了方式"
+          label="終了方式"
           value={mode}
-          onChange={setMode}
+          onChange={(next) => {
+            setMode(next)
+            setEndsAtError(null)
+          }}
           options={[
-            { value: 'window', label: '時間帯で指定' },
+            { value: 'window', label: '時間帯' },
             { value: 'until_released', label: '返すまで' },
           ]}
         />
 
-        <div className="df-input-datetime">
-          <label className="df-label" htmlFor="res-start">
+        <div className="nui-field" data-invalid={startsAtError ? 'true' : undefined}>
+          <label className="nui-field-label" htmlFor="res-start">
             開始時刻
           </label>
           <input
             id="res-start"
             type="datetime-local"
-            className="df-native-input"
+            className="nui-input df-native-input df-tabular"
             value={startsAt}
-            onChange={(e) => setStartsAt(e.target.value)}
+            onChange={(e) => {
+              setStartsAt(e.target.value)
+              if (startsAtError) setStartsAtError(null)
+            }}
           />
+          {startsAtError && (
+            <span className="nui-field-error" role="alert">
+              {startsAtError}
+            </span>
+          )}
         </div>
 
         {mode === 'window' && (
-          <div className="df-input-datetime">
-            <label className="df-label" htmlFor="res-end">
+          <div className="nui-field" data-invalid={endsAtError ? 'true' : undefined}>
+            <label className="nui-field-label" htmlFor="res-end">
               終了時刻
             </label>
             <input
               id="res-end"
               type="datetime-local"
-              className="df-native-input"
+              className="nui-input df-native-input df-tabular"
               value={endsAt}
-              onChange={(e) => setEndsAt(e.target.value)}
+              onChange={(e) => {
+                setEndsAt(e.target.value)
+                if (endsAtError) setEndsAtError(null)
+              }}
             />
+            {endsAtError && (
+              <span className="nui-field-error" role="alert">
+                {endsAtError}
+              </span>
+            )}
           </div>
         )}
 
-        <TextField
-          label="メモ（任意）"
-          placeholder="例: 実機の音響確認"
-          value={note}
-          onChange={(e) => setNote(e.target.value)}
-        />
-
-        <div className="df-policy-note">
-          すでに貸出中の台を予約した場合、その貸出は予約の開始時刻までに限られます。重なる予約は作成できません。
-        </div>
+        <TextField label="メモ" value={note} onChange={(e) => setNote(e.target.value)} />
       </Stack>
     </Modal>
   )

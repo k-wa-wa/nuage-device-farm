@@ -1,14 +1,24 @@
-import { useEffect, useState } from 'react'
-import { Radar } from 'lucide-react'
-import { Alert, Button, Chip, Modal, SelectField, Stack, TextField } from '@nuage/ui'
-import { discoverDevices, formatApiError } from '../api'
+import { useEffect, useMemo, useState, type ClipboardEvent, type KeyboardEvent } from 'react'
+import { Check, Plus, Radar, X } from 'lucide-react'
+import { Alert, Button, Chip, Modal, SelectField, Stack } from '@nuage/ui'
+import { ApiError, discoverDevices, formatApiError } from '../api'
 import type { Device, DeviceInput, DiscoveredDevice, PolicyInfo } from '../types'
+import {
+  normalizeSuffixes,
+  normalizeTag,
+  splitHostname,
+  stripPastedSuffix,
+  validateHostLabel,
+  validateTag,
+} from '../utils'
 
 interface DeviceFormModalProps {
   open: boolean
   mode: 'create' | 'edit'
   initialDevice?: Device | null
   policy: PolicyInfo | null
+  existingTags: string[]
+  registeredHostnames: string[]
   onClose: () => void
   onSubmit: (input: DeviceInput) => Promise<void>
 }
@@ -18,17 +28,24 @@ export function DeviceFormModal({
   mode,
   initialDevice,
   policy,
+  existingTags,
+  registeredHostnames,
   onClose,
   onSubmit,
 }: DeviceFormModalProps) {
   const typeOptions = Object.keys(policy?.device_types ?? {})
   const networkOptions = policy?.networks?.length ? policy.networks : ['lan']
+  const suffixes = normalizeSuffixes(policy?.allowed_suffixes)
+  const defaultSuffix = suffixes[0] ?? '.local'
 
-  const [name, setName] = useState('')
-  const [hostname, setHostname] = useState('')
+  const [hostLabel, setHostLabel] = useState('')
+  const [hostSuffix, setHostSuffix] = useState(defaultSuffix)
+  const [hostError, setHostError] = useState<string | null>(null)
   const [deviceType, setDeviceType] = useState('')
   const [network, setNetwork] = useState('')
-  const [tagsRaw, setTagsRaw] = useState('')
+  const [tags, setTags] = useState<string[]>([])
+  const [tagDraft, setTagDraft] = useState('')
+  const [tagError, setTagError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -40,24 +57,84 @@ export function DeviceFormModal({
   useEffect(() => {
     if (!open) return
     setError(null)
+    setHostError(null)
+    setTagError(null)
+    setTagDraft('')
     setCandidates([])
     setDiscoverTried(false)
     setDiscoverError(null)
     if (mode === 'edit' && initialDevice) {
-      setName(initialDevice.name)
-      setHostname(initialDevice.hostname)
+      const split = splitHostname(initialDevice.hostname, suffixes)
+      setHostLabel(split.label)
+      setHostSuffix(split.suffix)
       setDeviceType(initialDevice.device_type)
       setNetwork(initialDevice.network)
-      setTagsRaw(initialDevice.tags.join(', '))
+      setTags(initialDevice.tags)
     } else {
-      setName('')
-      setHostname('')
+      setHostLabel('')
+      setHostSuffix(defaultSuffix)
       setDeviceType(typeOptions[0] ?? 'raspberry-pi-5')
       setNetwork(networkOptions[0] ?? 'lan')
-      setTagsRaw('')
+      setTags([])
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, mode, initialDevice?.id])
+
+  const registeredSet = useMemo(
+    () => new Set(registeredHostnames.map((h) => h.trim().toLowerCase())),
+    [registeredHostnames],
+  )
+
+  const suggestedTags = useMemo(() => {
+    const selected = new Set(tags)
+    return existingTags.filter((t) => !selected.has(t))
+  }, [existingTags, tags])
+
+  const handleHostChange = (raw: string) => {
+    const next = stripPastedSuffix(raw, suffixes)
+    setHostLabel(next)
+    if (hostError) {
+      setHostError(validateHostLabel(next))
+    }
+  }
+
+  const handleHostPaste = (e: ClipboardEvent<HTMLInputElement>) => {
+    const pasted = e.clipboardData.getData('text')
+    if (!pasted) return
+    const stripped = stripPastedSuffix(pasted, suffixes)
+    if (stripped !== pasted) {
+      e.preventDefault()
+      setHostLabel(stripped)
+      if (hostError) {
+        setHostError(validateHostLabel(stripped))
+      }
+    }
+  }
+
+  const addTag = (raw: string): boolean => {
+    const err = validateTag(raw)
+    if (err) {
+      setTagError(err)
+      return false
+    }
+    const norm = normalizeTag(raw)
+    setTagError(null)
+    if (!norm) return true
+    setTags((prev) => (prev.includes(norm) ? prev : [...prev, norm]))
+    setTagDraft('')
+    return true
+  }
+
+  const removeTag = (target: string) => {
+    setTags((prev) => prev.filter((t) => t !== target))
+  }
+
+  const handleTagKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+      e.preventDefault()
+      addTag(tagDraft)
+    }
+  }
 
   const handleDiscover = async () => {
     setDiscovering(true)
@@ -75,10 +152,10 @@ export function DeviceFormModal({
   }
 
   const applyCandidate = (c: DiscoveredDevice) => {
-    setHostname(c.hostname)
-    if (!name.trim()) {
-      setName(c.hostname.replace(/\.local$/i, ''))
-    }
+    const split = splitHostname(c.hostname, suffixes)
+    setHostLabel(split.label)
+    setHostSuffix(split.suffix)
+    setHostError(null)
     if (c.network) {
       setNetwork(c.network)
     }
@@ -86,22 +163,65 @@ export function DeviceFormModal({
 
   const handleSave = async () => {
     setError(null)
-    const tags = tagsRaw
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
+    const cleanLabel = hostLabel.trim().toLowerCase()
+    const nextHostError = validateHostLabel(cleanLabel)
+    if (nextHostError) {
+      setHostError(nextHostError)
+      return
+    }
+    setHostError(null)
+
+    let nextTags = tags
+    if (tagDraft.trim()) {
+      const draftErr = validateTag(tagDraft)
+      if (draftErr) {
+        setTagError(draftErr)
+        return
+      }
+      const norm = normalizeTag(tagDraft)
+      if (norm && !nextTags.includes(norm)) {
+        nextTags = [...nextTags, norm]
+      }
+      setTags(nextTags)
+      setTagDraft('')
+    }
+    setTagError(null)
+
+    const fullHostname = `${cleanLabel}${hostSuffix}`
+    // 名前はホスト名から決める。編集時に既存の別名がある場合のみ保持する。
+    let derivedName = cleanLabel
+    if (mode === 'edit' && initialDevice) {
+      const prev = splitHostname(initialDevice.hostname, suffixes)
+      const prevName = initialDevice.name.trim()
+      if (
+        prevName &&
+        prevName.toLowerCase() !== prev.label.toLowerCase() &&
+        prevName.toLowerCase() !== initialDevice.hostname.trim().toLowerCase()
+      ) {
+        derivedName = prevName
+      }
+    }
+
     setSaving(true)
     try {
       await onSubmit({
-        name: name.trim(),
-        hostname: hostname.trim(),
-        device_type: deviceType,
-        network,
-        tags,
+        name: derivedName,
+        hostname: fullHostname,
+        device_type: deviceType || typeOptions[0] || 'raspberry-pi-5',
+        network: network || networkOptions[0] || 'lan',
+        tags: nextTags,
       })
       onClose()
     } catch (err) {
-      setError(formatApiError(err, '保存に失敗しました。'))
+      const msg = formatApiError(err, '保存に失敗しました。')
+      if (
+        err instanceof ApiError &&
+        (err.code === 'policy_denied' || msg.includes('ホスト名') || msg.includes('IP アドレス'))
+      ) {
+        setHostError(msg)
+      } else {
+        setError(msg)
+      }
     } finally {
       setSaving(false)
     }
@@ -112,7 +232,7 @@ export function DeviceFormModal({
       open={open}
       onClose={onClose}
       closeDisabled={saving}
-      title={mode === 'create' ? 'デバイスを登録する' : 'デバイスを編集する'}
+      title={mode === 'create' ? 'デバイスを登録' : 'デバイスを編集'}
       footer={
         <>
           <Button variant="secondary" onClick={onClose} disabled={saving}>
@@ -127,43 +247,33 @@ export function DeviceFormModal({
       <Stack gap="md">
         {error && <Alert tone="warn">{error}</Alert>}
 
-        <TextField
-          label="名前"
-          placeholder="例: vertfx-pi-1"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-        />
-
-        <TextField
-          label="ホスト名（.local のみ・IP アドレスは入力しません）"
-          placeholder="例: vertfx-1.local"
-          value={hostname}
-          onChange={(e) => setHostname(e.target.value)}
-        />
-
-        <SelectField
-          label="デバイスタイプ"
-          value={deviceType}
-          onChange={(e) => setDeviceType(e.target.value)}
-          options={typeOptions.map((t) => {
-            const ports = policy?.device_types[t]?.allowed_ports ?? []
-            return { value: t, label: `${t}（許可ポート: ${ports.join(', ')}）` }
-          })}
-        />
-
-        <SelectField
-          label="所属ネットワーク"
-          value={network}
-          onChange={(e) => setNetwork(e.target.value)}
-          options={networkOptions.map((n) => ({ value: n, label: n }))}
-        />
-
-        <TextField
-          label="タグ（カンマ区切り）"
-          placeholder="例: vertfx-pi, arm64"
-          value={tagsRaw}
-          onChange={(e) => setTagsRaw(e.target.value)}
-        />
+        <div className="nui-field" data-invalid={hostError ? 'true' : undefined}>
+          <label className="nui-field-label" htmlFor="df-hostname-input">
+            ホスト名
+          </label>
+          <div className="df-suffix-field">
+            <input
+              id="df-hostname-input"
+              type="text"
+              className="df-suffix-input"
+              placeholder="vertfx-1"
+              value={hostLabel}
+              onChange={(e) => handleHostChange(e.target.value)}
+              onPaste={handleHostPaste}
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+            />
+            <span className="df-suffix-label" aria-hidden="true">
+              {hostSuffix}
+            </span>
+          </div>
+          {hostError && (
+            <span className="nui-field-error" role="alert">
+              {hostError}
+            </span>
+          )}
+        </div>
 
         {mode === 'create' && (
           <Stack gap="sm">
@@ -174,42 +284,132 @@ export function DeviceFormModal({
               onClick={() => void handleDiscover()}
               loading={discovering}
             >
-              同じ網で見つかった機器を候補に出す
+              機器を探す
             </Button>
 
             {discoverError && <Alert tone="warn">{discoverError}</Alert>}
 
             {discoverTried && !discovering && !discoverError && candidates.length === 0 && (
-              <div className="df-muted">見つかった機器はありませんでした。ホスト名を直接入力してください。</div>
+              <div className="df-muted">見つかりませんでした。</div>
             )}
 
             {candidates.length > 0 && (
               <div className="df-candidate-list">
-                {candidates.map((c) => (
-                  <button
-                    key={c.hostname}
-                    type="button"
-                    className="df-candidate-item"
-                    onClick={() => applyCandidate(c)}
-                  >
-                    <div>
-                      <div className="df-mono">{c.hostname}</div>
-                      {c.services.length > 0 && (
-                        <div className="df-muted">{c.services.join(', ')}</div>
-                      )}
-                    </div>
-                    <Chip tone="accent">選択</Chip>
-                  </button>
-                ))}
+                {candidates.map((c) => {
+                  const split = splitHostname(c.hostname, suffixes)
+                  const selected = hostLabel.trim().toLowerCase() === split.label
+                  const registered = registeredSet.has(c.hostname.trim().toLowerCase())
+                  return (
+                    <button
+                      key={c.hostname}
+                      type="button"
+                      className="df-candidate-item"
+                      data-selected={selected ? 'true' : undefined}
+                      onClick={() => applyCandidate(c)}
+                    >
+                      <span className="df-mono">{c.hostname}</span>
+                      <span className="df-candidate-end">
+                        {registered && <Chip tone="neutral">登録済み</Chip>}
+                        {selected && <Check size={16} aria-hidden="true" />}
+                      </span>
+                    </button>
+                  )
+                })}
               </div>
             )}
           </Stack>
         )}
 
-        <div className="df-policy-note">
-          登録時に中継役経由で接続確認を行います。つながらなくても「停止中」として登録できます。
-          許可される範囲（{policy?.allowed_suffixes.join(', ') || '.local'} /{' '}
-          {policy?.allowed_cidrs.join(', ') || '-'}）とポートは画面からは変更できません。
+        {typeOptions.length > 1 && (
+          <SelectField
+            label="デバイスタイプ"
+            value={deviceType}
+            onChange={(e) => setDeviceType(e.target.value)}
+            options={typeOptions.map((t) => ({ value: t, label: t }))}
+          />
+        )}
+
+        {networkOptions.length > 1 && (
+          <SelectField
+            label="ネットワーク"
+            value={network}
+            onChange={(e) => setNetwork(e.target.value)}
+            options={networkOptions.map((n) => ({ value: n, label: n }))}
+          />
+        )}
+
+        <div className="nui-field" data-invalid={tagError ? 'true' : undefined}>
+          <label className="nui-field-label" htmlFor="df-tag-input">
+            タグ
+          </label>
+          <div className="df-tag-editor">
+            {tags.length > 0 && (
+              <div className="df-tag-row">
+                {tags.map((tag) => (
+                  <span key={tag} className="df-tag-chip">
+                    <span>{tag}</span>
+                    <button
+                      type="button"
+                      className="df-tag-chip-remove"
+                      aria-label={`${tag} を削除`}
+                      onClick={() => removeTag(tag)}
+                    >
+                      <X size={14} aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="df-tag-input-row">
+              <input
+                id="df-tag-input"
+                type="text"
+                className="nui-input"
+                placeholder="タグ名"
+                value={tagDraft}
+                onChange={(e) => {
+                  setTagDraft(e.target.value)
+                  if (tagError) setTagError(validateTag(e.target.value))
+                }}
+                onKeyDown={handleTagKeyDown}
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+              />
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Plus size={15} />}
+                onClick={() => addTag(tagDraft)}
+                disabled={!tagDraft.trim()}
+              >
+                追加
+              </Button>
+            </div>
+
+            {tagError && (
+              <span className="nui-field-error" role="alert">
+                {tagError}
+              </span>
+            )}
+
+            {suggestedTags.length > 0 && (
+              <div className="df-tag-suggestions">
+                {suggestedTags.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    className="df-tag-suggest-btn"
+                    onClick={() => addTag(tag)}
+                  >
+                    <Plus size={12} aria-hidden="true" />
+                    <span>{tag}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       </Stack>
     </Modal>

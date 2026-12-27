@@ -8,6 +8,7 @@ import {
   Plus,
   RefreshCw,
   Trash2,
+  X,
 } from 'lucide-react'
 import {
   Alert,
@@ -58,6 +59,7 @@ import type {
   OverviewResponse,
   PolicyInfo,
 } from './types'
+import { formatDeviceHeading } from './utils'
 
 const STATE_META: Record<DeviceState, { label: string; tone: Tone }> = {
   available: { label: '空き', tone: 'success' },
@@ -91,8 +93,18 @@ function healthErrorLabel(kind: string): string {
     case 'unreachable':
       return '接続できません'
     default:
-      return '状態未確認です'
+      return '状態未確認'
   }
+}
+
+function deleteConfirmText(name: string, activeLeases: number, activeReservations: number): string {
+  const parts: string[] = []
+  if (activeLeases > 0) parts.push(`貸出（${activeLeases} 件）`)
+  if (activeReservations > 0) parts.push(`予約（${activeReservations} 件）`)
+  if (parts.length === 0) {
+    return `${name} を削除します。`
+  }
+  return `${name} には進行中の${parts.join('と')}があります。削除すると通信も切断されます。`
 }
 
 function DeviceFarmMain() {
@@ -116,24 +128,27 @@ function DeviceFarmMain() {
   } | null>(null)
   const [disableConfirm, setDisableConfirm] = useState<DeviceView | null>(null)
 
-  const loadAll = useCallback(async (isInitial = false) => {
-    if (isInitial) setLoading(true)
-    else setRefreshing(true)
-    try {
-      const [ov, pol] = await Promise.all([
-        fetchOverview(),
-        policy ? Promise.resolve(policy) : fetchPolicy(),
-      ])
-      setOverview(ov)
-      setPolicy(pol)
-      setError(null)
-    } catch (err) {
-      setError(formatApiError(err, '情報の取得に失敗しました。'))
-    } finally {
-      setLoading(false)
-      setRefreshing(false)
-    }
-  }, [policy])
+  const loadAll = useCallback(
+    async (isInitial = false) => {
+      if (isInitial) setLoading(true)
+      else setRefreshing(true)
+      try {
+        const [ov, pol] = await Promise.all([
+          fetchOverview(),
+          policy ? Promise.resolve(policy) : fetchPolicy(),
+        ])
+        setOverview(ov)
+        setPolicy(pol)
+        setError(null)
+      } catch (err) {
+        setError(formatApiError(err, '情報の取得に失敗しました。'))
+      } finally {
+        setLoading(false)
+        setRefreshing(false)
+      }
+    },
+    [policy],
+  )
 
   useEffect(() => {
     void loadAll(true)
@@ -145,6 +160,24 @@ function DeviceFarmMain() {
 
   const devices = overview?.devices ?? []
   const queue = overview?.queue ?? []
+  const suffixes = policy?.allowed_suffixes
+  const showDeviceType = Object.keys(policy?.device_types ?? {}).length > 1
+  const showNetwork = (policy?.networks?.length ?? 0) > 1
+
+  const existingTags = useMemo(() => {
+    const set = new Set<string>()
+    for (const v of devices) {
+      for (const t of v.device.tags) {
+        set.add(t)
+      }
+    }
+    return [...set].sort()
+  }, [devices])
+
+  const registeredHostnames = useMemo(
+    () => devices.map((v) => v.device.hostname),
+    [devices],
+  )
 
   const counts = useMemo(() => {
     const c: Record<DeviceState, number> = {
@@ -161,7 +194,11 @@ function DeviceFarmMain() {
 
   const allReservations = useMemo(() => {
     const rows = devices.flatMap((v) =>
-      v.reservations.map((r) => ({ ...r, deviceName: v.device.name, hostname: v.device.hostname })),
+      v.reservations.map((r) => ({
+        ...r,
+        deviceName: v.device.name,
+        hostname: v.device.hostname,
+      })),
     )
     rows.sort((a, b) => a.starts_at.localeCompare(b.starts_at))
     return rows
@@ -170,17 +207,17 @@ function DeviceFarmMain() {
   const handleSaveDevice = async (input: DeviceInput) => {
     if (deviceModal?.mode === 'edit' && deviceModal.device) {
       await updateDevice(deviceModal.device.id, input)
-      toast('デバイスを更新しました。', 'success')
+      toast('更新しました。', 'success')
     } else {
       await createDevice(input)
-      toast('デバイスを登録しました。', 'success')
+      toast('登録しました。', 'success')
     }
     await loadAll(false)
   }
 
   const handleCreateReservation = async (input: CreateReservationInput) => {
     await createReservation(input)
-    toast('予約を作成しました。', 'success')
+    toast('予約しました。', 'success')
     await loadAll(false)
   }
 
@@ -203,7 +240,7 @@ function DeviceFarmMain() {
   const handleAcknowledge = async (dev: Device) => {
     try {
       await acknowledgeDevice(dev.id)
-      toast('「要確認」を解除しました。', 'success')
+      toast('要確認を解除しました。', 'success')
       await loadAll(false)
     } catch (err) {
       toast(formatApiError(err, '解除に失敗しました。'), 'warn')
@@ -224,7 +261,7 @@ function DeviceFarmMain() {
     try {
       await deleteDevice(dev.id, force)
       setDeleteConfirm(null)
-      toast('デバイスを削除しました。', 'success')
+      toast('削除しました。', 'success')
       await loadAll(false)
     } catch (err) {
       if (err instanceof ApiError && err.code === 'confirm_required') {
@@ -249,12 +286,31 @@ function DeviceFarmMain() {
     }
   }
 
+  const summaryItems = (
+    [
+      { key: 'available', tone: 'success', label: '空き', count: counts.available },
+      { key: 'leased', tone: 'accent', label: '使用中', count: counts.leased },
+      { key: 'reserved', tone: 'blocked', label: '予約中', count: counts.reserved },
+      { key: 'offline', tone: 'warn', label: '停止中', count: counts.offline },
+      { key: 'needs_attention', tone: 'warn', label: '要確認', count: counts.needs_attention },
+      { key: 'disabled', tone: 'neutral', label: '貸出停止', count: counts.disabled },
+      { key: 'queue', tone: 'accent', label: '順番待ち', count: queue.length },
+    ] satisfies Array<{ key: string; tone: Tone; label: string; count: number }>
+  ).filter((item) => item.count > 0)
+
+  const disableHeading = disableConfirm
+    ? formatDeviceHeading(disableConfirm.device.name, disableConfirm.device.hostname, suffixes)
+    : null
+  const deleteHeading = deleteConfirm
+    ? formatDeviceHeading(deleteConfirm.device.name, deleteConfirm.device.hostname, suffixes)
+    : null
+
   return (
     <Page
       title="Device Farm"
-      subtitle="実機・常設デバイスの状態と予約"
+      autoHideBars
       loading={loading}
-      loadingMessage="状態を読み込んでいます..."
+      loadingMessage="読み込んでいます..."
       end={
         <div className="df-toolbar-actions">
           <IconButton
@@ -263,14 +319,13 @@ function DeviceFarmMain() {
             onClick={() => void loadAll(false)}
             loading={refreshing}
           />
-          <Button
-            variant="primary"
-            size="sm"
-            icon={<Plus size={16} />}
-            onClick={() => setDeviceModal({ mode: 'create', device: null })}
-          >
-            登録
-          </Button>
+          {devices.length > 0 && (
+            <IconButton
+              label="デバイスを登録する"
+              icon={<Plus size={20} />}
+              onClick={() => setDeviceModal({ mode: 'create', device: null })}
+            />
+          )}
         </div>
       }
       headerExtra={
@@ -280,8 +335,14 @@ function DeviceFarmMain() {
             value={tab}
             onChange={setTab}
             options={[
-              { value: 'devices', label: `デバイス (${devices.length})` },
-              { value: 'reservations', label: `予約表 (${allReservations.length})` },
+              {
+                value: 'devices',
+                label: devices.length > 0 ? `デバイス ${devices.length}` : 'デバイス',
+              },
+              {
+                value: 'reservations',
+                label: allReservations.length > 0 ? `予約表 ${allReservations.length}` : '予約表',
+              },
             ]}
           />
         </Container>
@@ -295,15 +356,13 @@ function DeviceFarmMain() {
             </Alert>
           )}
 
-          {policy && (
+          {tab === 'devices' && devices.length > 0 && summaryItems.length > 0 && (
             <div className="df-summary-bar">
-              <Chip tone="success">空き {counts.available}</Chip>
-              <Chip tone="accent">使用中 {counts.leased}</Chip>
-              <Chip tone="blocked">予約中 {counts.reserved}</Chip>
-              {counts.offline > 0 && <Chip tone="warn">停止中 {counts.offline}</Chip>}
-              {counts.needs_attention > 0 && <Chip tone="warn">要確認 {counts.needs_attention}</Chip>}
-              {counts.disabled > 0 && <Chip tone="neutral">貸出停止 {counts.disabled}</Chip>}
-              {queue.length > 0 && <Chip tone="accent">順番待ち {queue.length}</Chip>}
+              {summaryItems.map((item) => (
+                <Chip key={item.key} tone={item.tone} className="df-tabular">
+                  {item.label} {item.count}
+                </Chip>
+              ))}
             </div>
           )}
 
@@ -311,11 +370,17 @@ function DeviceFarmMain() {
             <Stack gap="lg">
               {devices.length === 0 ? (
                 <EmptyState>
-                  <Stack gap="xs">
-                    <strong>登録されたデバイスはありません</strong>
-                    <span>
-                      右上の「登録」ボタンから、同じ網で見つかった機器や .local のホスト名を追加してください。
-                    </span>
+                  <Stack gap="sm" align="center">
+                    <strong>デバイスがありません</strong>
+                    <div className="df-empty-actions">
+                      <Button
+                        variant="primary"
+                        icon={<Plus size={16} />}
+                        onClick={() => setDeviceModal({ mode: 'create', device: null })}
+                      >
+                        デバイスを登録する
+                      </Button>
+                    </div>
                   </Stack>
                 </EmptyState>
               ) : (
@@ -324,6 +389,9 @@ function DeviceFarmMain() {
                     <DeviceCard
                       key={v.device.id}
                       view={v}
+                      suffixes={suffixes}
+                      showDeviceType={showDeviceType}
+                      showNetwork={showNetwork}
                       onReserve={() => setReservationTargetId(v.device.id)}
                       onEdit={() => setDeviceModal({ mode: 'edit', device: v.device })}
                       onToggleDisabled={() => void handleToggleDisabled(v)}
@@ -337,7 +405,8 @@ function DeviceFarmMain() {
               {queue.length > 0 && (
                 <Stack gap="sm">
                   <h2 className="df-section-title">順番待ち</h2>
-                  <div className="df-table-wrap">
+
+                  <div className="df-queue-desktop">
                     <Table>
                       <TableHead>
                         <TableRow>
@@ -352,92 +421,146 @@ function DeviceFarmMain() {
                       <TableBody>
                         {queue.map((q) => (
                           <TableRow key={q.id}>
-                            <TableCell>{q.position ?? '-'}</TableCell>
+                            <TableCell className="df-tabular">{q.position ?? '-'}</TableCell>
                             <TableCell>{q.app}</TableCell>
-                            <TableCell className="df-mono">{q.branch}</TableCell>
-                            <TableCell>{q.requested_tags.join(', ') || '-'}</TableCell>
+                            <TableCell className="df-queue-branch">{q.branch}</TableCell>
+                            <TableCell>
+                              <div className="df-tag-row">
+                                {q.requested_tags.length > 0
+                                  ? q.requested_tags.map((t) => (
+                                      <Chip key={t} tone="neutral">
+                                        {t}
+                                      </Chip>
+                                    ))
+                                  : '-'}
+                              </div>
+                            </TableCell>
                             <TableCell>
                               <Chip tone={q.status === 'assigned' ? 'success' : 'accent'}>
                                 {q.status === 'assigned' ? '割当済み' : '待機中'}
                               </Chip>
                             </TableCell>
                             <TableCell>
-                              <Button
-                                variant="secondary"
+                              <IconButton
+                                label="順番待ちを取り消す"
                                 size="sm"
+                                className="df-muted-icon-btn"
+                                icon={<X size={16} />}
                                 onClick={() => void handleCancelQueue(q.id)}
-                              >
-                                取消
-                              </Button>
+                              />
                             </TableCell>
                           </TableRow>
                         ))}
                       </TableBody>
                     </Table>
                   </div>
+
+                  <div className="df-queue-mobile">
+                    {queue.map((q) => (
+                      <div key={q.id} className="df-queue-card">
+                        <div className="df-queue-card-body">
+                          <div className="df-queue-card-head">
+                            <span className="df-muted df-tabular">{q.position ?? '-'}</span>
+                            <strong>{q.app}</strong>
+                            <Chip tone={q.status === 'assigned' ? 'success' : 'accent'}>
+                              {q.status === 'assigned' ? '割当済み' : '待機中'}
+                            </Chip>
+                          </div>
+                          <div className="df-queue-branch df-muted">{q.branch}</div>
+                          {q.requested_tags.length > 0 && (
+                            <div className="df-tag-row">
+                              {q.requested_tags.map((t) => (
+                                <Chip key={t} tone="neutral">
+                                  {t}
+                                </Chip>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        <IconButton
+                          label="順番待ちを取り消す"
+                          className="df-muted-icon-btn"
+                          icon={<X size={18} />}
+                          onClick={() => void handleCancelQueue(q.id)}
+                        />
+                      </div>
+                    ))}
+                  </div>
                 </Stack>
               )}
             </Stack>
           ) : (
             <Stack gap="md">
-              <div className="df-section-head">
-                <h2 className="df-section-title">現在および今後の予約</h2>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon={<CalendarPlus size={16} />}
-                  disabled={devices.length === 0}
-                  onClick={() => setReservationTargetId(devices[0]?.device.id ?? '')}
-                >
-                  予約を作る
-                </Button>
-              </div>
-
               {allReservations.length === 0 ? (
                 <EmptyState>
-                  <Stack gap="xs">
-                    <strong>予定されている予約はありません</strong>
-                    <span>「予約を作る」から時間帯または「返すまで」で台を押さえられます。</span>
+                  <Stack gap="sm" align="center">
+                    <strong>予約はありません</strong>
+                    {devices.length > 0 && (
+                      <div className="df-empty-actions">
+                        <Button
+                          variant="primary"
+                          icon={<CalendarPlus size={16} />}
+                          onClick={() => setReservationTargetId(devices[0]?.device.id ?? '')}
+                        >
+                          予約する
+                        </Button>
+                      </div>
+                    )}
                   </Stack>
                 </EmptyState>
               ) : (
-                <div className="df-res-list">
-                  {allReservations.map((r) => (
-                    <div key={r.id} className="df-res-row">
-                      <Stack gap="xs">
-                        <div className="df-summary-bar">
-                          <strong>{r.deviceName}</strong>
-                          <span className="df-mono">{r.hostname}</span>
-                          <Chip tone="blocked">
-                            {r.mode === 'until_released' ? '返すまで' : '時間帯'}
-                          </Chip>
+                <>
+                  <div className="df-section-head">
+                    <h2 className="df-section-title">予約一覧</h2>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      icon={<CalendarPlus size={16} />}
+                      disabled={devices.length === 0}
+                      onClick={() => setReservationTargetId(devices[0]?.device.id ?? '')}
+                    >
+                      予約する
+                    </Button>
+                  </div>
+                  <div className="df-res-list">
+                    {allReservations.map((r) => {
+                      const heading = formatDeviceHeading(r.deviceName, r.hostname, suffixes)
+                      return (
+                        <div key={r.id} className="df-res-row">
+                          <div className="df-res-body">
+                            <div className="df-summary-bar">
+                              <span
+                                className={`df-res-title${heading.subtitle ? ' df-res-title-named' : ''}`}
+                              >
+                                {heading.title}
+                              </span>
+                              {heading.subtitle && (
+                                <span className="df-mono df-muted">{heading.subtitle}</span>
+                              )}
+                              <Chip tone="blocked">
+                                {r.mode === 'until_released' ? '返すまで' : '時間帯'}
+                              </Chip>
+                            </div>
+                            <div className="df-muted df-tabular">
+                              {r.reserved_by} ／ {formatDateTime(r.starts_at)} 〜{' '}
+                              {r.mode === 'until_released' ? '返すまで' : formatDateTime(r.ends_at)}
+                            </div>
+                            {r.note && <div className="df-muted">{r.note}</div>}
+                          </div>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => void handleReleaseReservation(r.id)}
+                          >
+                            {r.mode === 'until_released' ? '終了' : '取消'}
+                          </Button>
                         </div>
-                        <div className="df-muted">
-                          予約者: {r.reserved_by} ／ {formatDateTime(r.starts_at)} 〜{' '}
-                          {r.mode === 'until_released' ? '返すまで' : formatDateTime(r.ends_at)}
-                        </div>
-                        {r.note && <div className="df-muted">メモ: {r.note}</div>}
-                      </Stack>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => void handleReleaseReservation(r.id)}
-                      >
-                        終了・取消
-                      </Button>
-                    </div>
-                  ))}
-                </div>
+                      )
+                    })}
+                  </div>
+                </>
               )}
             </Stack>
-          )}
-
-          {policy && (
-            <div className="df-policy-note">
-              許可される名前: {policy.allowed_suffixes.join(', ')} ／ 許可される範囲:{' '}
-              {policy.allowed_cidrs.join(', ')}（設定は git で管理されており、画面からは変更できません）。
-              この画面からデバイスへの接続や貸出秘密値の閲覧はできません。
-            </div>
           )}
         </Stack>
       </Container>
@@ -449,6 +572,8 @@ function DeviceFarmMain() {
           mode={deviceModal.mode}
           initialDevice={deviceModal.device}
           policy={policy}
+          existingTags={existingTags}
+          registeredHostnames={registeredHostnames}
           onClose={() => setDeviceModal(null)}
           onSubmit={handleSaveDevice}
         />
@@ -459,13 +584,14 @@ function DeviceFarmMain() {
           key={reservationTargetId}
           open
           devices={devices}
+          suffixes={suffixes}
           defaultDeviceId={reservationTargetId || undefined}
           onClose={() => setReservationTargetId(null)}
           onSubmit={handleCreateReservation}
         />
       )}
 
-      {disableConfirm && (
+      {disableConfirm && disableHeading && (
         <Modal
           open
           onClose={() => setDisableConfirm(null)}
@@ -485,14 +611,14 @@ function DeviceFarmMain() {
           }
         >
           <Alert tone="warn">
-            <strong>{disableConfirm.device.name}</strong> は現在使用中です（
+            <strong>{disableHeading.title}</strong> は使用中です（
             {disableConfirm.active_lease?.app} / {disableConfirm.active_lease?.branch}
-            ）。停止すると進行中の通信が切断され、この台は「要確認」になります。
+            ）。停止すると通信が切断され、要確認になります。
           </Alert>
         </Modal>
       )}
 
-      {deleteConfirm && (
+      {deleteConfirm && deleteHeading && (
         <Modal
           open
           onClose={() => setDeleteConfirm(null)}
@@ -512,9 +638,11 @@ function DeviceFarmMain() {
           }
         >
           <Alert tone="warn">
-            <strong>{deleteConfirm.device.name}</strong> には進行中の貸出（
-            {deleteConfirm.activeLeases} 件）または予約（{deleteConfirm.activeReservations}{' '}
-            件）があります。削除すると進行中の通信も切断されます。
+            {deleteConfirmText(
+              deleteHeading.title,
+              deleteConfirm.activeLeases,
+              deleteConfirm.activeReservations,
+            )}
           </Alert>
         </Modal>
       )}
@@ -524,6 +652,9 @@ function DeviceFarmMain() {
 
 interface DeviceCardProps {
   view: DeviceView
+  suffixes?: string[]
+  showDeviceType: boolean
+  showNetwork: boolean
   onReserve: () => void
   onEdit: () => void
   onToggleDisabled: () => void
@@ -533,6 +664,9 @@ interface DeviceCardProps {
 
 function DeviceCard({
   view,
+  suffixes,
+  showDeviceType,
+  showNetwork,
   onReserve,
   onEdit,
   onToggleDisabled,
@@ -541,30 +675,41 @@ function DeviceCard({
 }: DeviceCardProps) {
   const { device, state, active_lease: lease, active_reservation: res } = view
   const meta = STATE_META[state]
+  const heading = formatDeviceHeading(device.name, device.hostname, suffixes)
+  const hasAttributes = showDeviceType || showNetwork || device.tags.length > 0
+  const showHealthDetail =
+    device.health_status !== 'healthy' &&
+    device.health_error_kind !== 'dns_not_found' &&
+    Boolean(device.health_message) &&
+    !/mDNS/i.test(device.health_message)
 
   return (
     <Card>
       <Stack gap="sm">
         <div className="df-card-header">
-          <div>
-            <h3 className="df-card-title">{device.name}</h3>
-            <div className="df-card-sub">{device.hostname}</div>
+          <div className="df-card-identity">
+            <h3 className={`df-card-title${heading.subtitle ? ' df-card-title-named' : ''}`}>
+              {heading.title}
+            </h3>
+            {heading.subtitle && <div className="df-card-sub">{heading.subtitle}</div>}
           </div>
           <Chip tone={meta.tone}>{meta.label}</Chip>
         </div>
 
-        <div className="df-tag-row">
-          <Chip tone="neutral">{device.device_type}</Chip>
-          <Chip tone="neutral">{device.network}</Chip>
-          {device.tags.map((t) => (
-            <Chip key={t} tone="accent">
-              #{t}
-            </Chip>
-          ))}
-        </div>
+        {hasAttributes && (
+          <div className="df-tag-row">
+            {showDeviceType && <Chip tone="neutral">{device.device_type}</Chip>}
+            {showNetwork && <Chip tone="neutral">{device.network}</Chip>}
+            {device.tags.map((t) => (
+              <Chip key={t} tone="neutral">
+                {t}
+              </Chip>
+            ))}
+          </div>
+        )}
 
         {device.needs_attention && (
-          <div className="df-detail-box df-detail-box-warn">
+          <div className="df-detail-strip df-detail-strip-warn">
             <strong>要確認</strong>
             <span>
               {formatUiMessage(device.attention_reason) ||
@@ -574,62 +719,83 @@ function DeviceCard({
         )}
 
         {device.health_status !== 'healthy' && (
-          <div className="df-detail-box df-detail-box-warn">
+          <div className="df-detail-strip df-detail-strip-warn">
             <strong>{healthErrorLabel(device.health_error_kind)}</strong>
-            {device.health_message && <span>{formatUiMessage(device.health_message)}</span>}
+            {showHealthDetail && <span>{formatUiMessage(device.health_message)}</span>}
           </div>
         )}
 
         {lease && (
-          <div className="df-detail-box df-detail-box-accent">
+          <div className="df-detail-strip df-detail-strip-accent">
             <strong>
-              借り手: {lease.app} ({lease.branch})
+              {lease.app} · {lease.branch}
             </strong>
-            <span>期限: {formatDateTime(lease.expires_at)}</span>
+            <span className="df-detail-meta">〜 {formatDateTime(lease.expires_at)}</span>
           </div>
         )}
 
         {res && (
-          <div className="df-detail-box df-detail-box-blocked">
-            <strong>予約者: {res.reserved_by}</strong>
-            <span>
+          <div className="df-detail-strip df-detail-strip-blocked">
+            <strong>{res.reserved_by}</strong>
+            <span className="df-detail-meta">
               {formatDateTime(res.starts_at)} 〜{' '}
               {res.mode === 'until_released' ? '返すまで' : formatDateTime(res.ends_at)}
             </span>
           </div>
         )}
 
-        <div className="df-muted">最終確認: {formatDateTime(device.last_checked_at)}</div>
-
         <div className="df-actions">
-          {device.needs_attention && (
-            <Button
-              variant="primary"
-              size="sm"
-              icon={<CheckCircle2 size={15} />}
-              onClick={onAcknowledge}
-            >
-              確認済みにする
-            </Button>
-          )}
-          <Button variant="secondary" size="sm" icon={<CalendarPlus size={15} />} onClick={onReserve}>
-            予約
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            icon={device.disabled ? <PlayCircle size={15} /> : <PauseCircle size={15} />}
-            onClick={onToggleDisabled}
-          >
-            {device.disabled ? '再開' : '停止'}
-          </Button>
-          <IconButton label="編集する" icon={<Pencil size={16} />} onClick={onEdit} />
-          <IconButton
-            label="削除する"
-            variant="danger"
-            icon={<Trash2 size={16} />}
-            onClick={onDelete}
-          />
+          <div className="df-actions-primary">
+            {device.needs_attention ? (
+              <Button
+                variant="primary"
+                size="sm"
+                icon={<CheckCircle2 size={15} />}
+                onClick={onAcknowledge}
+              >
+                確認済みにする
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                size="sm"
+                icon={<CalendarPlus size={15} />}
+                onClick={onReserve}
+              >
+                予約する
+              </Button>
+            )}
+            {device.needs_attention && (
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<CalendarPlus size={15} />}
+                onClick={onReserve}
+              >
+                予約
+              </Button>
+            )}
+          </div>
+          <div className="df-actions-icons">
+            <IconButton
+              label={device.disabled ? '貸出を再開する' : '貸出を停止する'}
+              className="df-muted-icon-btn"
+              icon={device.disabled ? <PlayCircle size={18} /> : <PauseCircle size={18} />}
+              onClick={onToggleDisabled}
+            />
+            <IconButton
+              label="編集する"
+              className="df-muted-icon-btn"
+              icon={<Pencil size={17} />}
+              onClick={onEdit}
+            />
+            <IconButton
+              label="削除する"
+              variant="danger"
+              icon={<Trash2 size={17} />}
+              onClick={onDelete}
+            />
+          </div>
         </div>
       </Stack>
     </Card>

@@ -41,7 +41,7 @@ go run ./cmd/devstack --listen 127.0.0.1:8080 --static ./frontend/dist
 
 3. ブラウザで `http://127.0.0.1:8080` を開く。
    - 初期状態で `fake-pi-1`（正常・空き）と `offline-pi`（名前が引けません）が登録される。
-   - 「登録」→「同じ網で見つかった機器を候補に出す」で `fake-pi-1.local` / `fake-pi-2.local` を候補表示できる。
+   - 右上の「＋」→「機器を探す」で `fake-pi-1.local` / `fake-pi-2.local` を候補表示できる。
    - 画面の文言や予約作成・貸出停止・要確認解除・削除確認をそのまま試せる。
 
 4. 別ターミナルから CLI（`dfarm`）を試す。起動ログに出力された JWT パスを使う。
@@ -51,11 +51,14 @@ export DEVICE_FARM_SERVER_URL=http://127.0.0.1:8080
 export DEVICE_FARM_JWT_FILE=/tmp/nuage-device-farm-dev/cli.jwt
 
 go run ./cmd/dfarm list --json
-go run ./cmd/dfarm acquire --app demo --branch feat/sample --tag vertfx-pi --json
-# 出力された lease_id と lease_secret を指定して中継する（ポート番号は起動ログの echo port に合わせる）
-go run ./cmd/dfarm forward <lease_id> 2222:<echo_port> --secret <lease_secret>
-go run ./cmd/dfarm renew <lease_id> --secret <lease_secret> --json
-go run ./cmd/dfarm release <lease_id> --secret <lease_secret> --json
+acq=$(go run ./cmd/dfarm acquire --app demo --branch feat/sample --tag vertfx-pi --json)
+echo "$acq"
+lease_id=$(echo "$acq" | jq -r '.lease.id')
+lease_secret=$(echo "$acq" | jq -r '.lease_secret')
+# ポート番号は起動ログの echo port に合わせる
+go run ./cmd/dfarm forward "$lease_id" 2222:<echo_port> --secret "$lease_secret"
+go run ./cmd/dfarm renew "$lease_id" --secret "$lease_secret" --json
+go run ./cmd/dfarm release "$lease_id" --secret "$lease_secret" --json
 ```
 
 ## CLI 終了コード
