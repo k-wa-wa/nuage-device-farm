@@ -703,6 +703,8 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 	var remoteEOF atomic.Bool
 	var sentHalfClose atomic.Bool
 	var gotClientAck atomic.Bool
+	var ackSent atomic.Bool
+	var ackStartOnce sync.Once
 	remoteReadDone := make(chan struct{})
 	remoteCloseWriteDone := make(chan struct{})
 	var remoteCloseWriteOnce sync.Once
@@ -710,6 +712,35 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 	closeRemoteCloseWrite := func() {
 		remoteCloseWriteOnce.Do(func() {
 			close(remoteCloseWriteDone)
+		})
+	}
+	// 受信側 goroutine で wsWriteMu.Lock() を待つと下り詰まり中に ping/pong を読めず誤切断されるため、
+	// half-close-ack の送信は別 goroutine に任せる。
+	sendHalfCloseAckAsync := func() {
+		ackStartOnce.Do(func() {
+			copyWG.Add(1)
+			go func() {
+				defer copyWG.Done()
+				wsWriteMu.Lock()
+				if ctx.Err() != nil || wsClosed.Load() {
+					wsWriteMu.Unlock()
+					return
+				}
+				_ = wsConn.SetWriteDeadline(time.Time{})
+				werr := wsConn.WriteMessage(websocket.TextMessage, []byte(halfCloseAckControlMsg))
+				wsWriteMu.Unlock()
+				if werr != nil {
+					if !wsClosed.Load() {
+						cancel()
+					}
+					return
+				}
+				ackSent.Store(true)
+				if sentHalfClose.Load() && gotClientAck.Load() {
+					wsClosed.Store(true)
+					_ = wsConn.Close()
+				}
+			}()
 		})
 	}
 	// 中継役側も half-close 送信後は相手の half-close-ack を受け取るまで閉じない。
@@ -753,7 +784,7 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 			markAlive()
 			if msgType == websocket.TextMessage && string(data) == halfCloseAckControlMsg {
 				gotClientAck.Store(true)
-				if clientHalfClosed.Load() && remoteEOF.Load() {
+				if clientHalfClosed.Load() && remoteEOF.Load() && ackSent.Load() {
 					wsClosed.Store(true)
 					_ = wsConn.Close()
 					return
@@ -777,19 +808,7 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 				clientHalfClosed.Store(true)
 				closeRemoteCloseWrite()
 				startRemoteWait()
-				wsWriteMu.Lock()
-				_ = wsConn.SetWriteDeadline(time.Time{})
-				werr := wsConn.WriteMessage(websocket.TextMessage, []byte(halfCloseAckControlMsg))
-				wsWriteMu.Unlock()
-				if werr != nil {
-					cancel()
-					return
-				}
-				if sentHalfClose.Load() && gotClientAck.Load() {
-					wsClosed.Store(true)
-					_ = wsConn.Close()
-					return
-				}
+				sendHalfCloseAckAsync()
 				// 片方向終端後も Pong と切断および half-close-ack を検知できるよう ReadMessage を継続する
 				continue
 			}

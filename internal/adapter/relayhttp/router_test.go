@@ -325,3 +325,71 @@ func TestRelayHTTPHalfClosePreservesDelayedReadAcrossPings(t *testing.T) {
 	}
 	stream.WaitHalfCloseAck()
 }
+
+func TestRelayHTTPHalfCloseWhileDownlinkBackpressured(t *testing.T) {
+	// デバイスが 40 MiB を送って下りが詰まってからサーバー側が CloseWrite し、
+	// 死活閾値を大きく超える間読まずに待っても誤切断されず全量届くことを検証する。
+	const totalBytes = 40 * 1024 * 1024
+	payload := make([]byte, totalBytes)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+
+	devLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devLn.Close()
+	devPort := devLn.Addr().(*net.TCPAddr).Port
+	go func() {
+		conn, aerr := devLn.Accept()
+		if aerr != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = conn.Write(payload)
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+
+	policy := domain.Policy{
+		AllowedSuffixes: []string{".local"},
+		AllowedCIDRs:    []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+		Networks: map[string]domain.NetworkPolicySpec{
+			"lan": {Name: "lan", MDNSScanCIDR: netip.MustParsePrefix("127.0.0.1/32")},
+		},
+		DeviceTypes: map[string]domain.DeviceTypePolicy{
+			"raspberry-pi-5": {
+				AllowedPorts: []int{devPort},
+				HealthChecks: []domain.HealthCheckSpec{{Type: domain.HealthCheckTCP, Port: devPort}},
+			},
+		},
+	}
+	const allowedSub = "spiffe://nuage/ns/nuage-device-farm/sa/device-farm-server"
+	dialer := tcpdial.NewDialer(policy, 2*time.Second)
+	svc := usecase.NewRelay(policy, []string{allowedSub}, staticSubVerifier{sub: allowedSub}, staticResolver{addr: netip.MustParseAddr("127.0.0.1")}, dialer, nil)
+	srv := httptest.NewServer(relayhttp.NewRouter(svc, "lan", relayhttp.WithWSKeepalive(50*time.Millisecond, 200*time.Millisecond)))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/forward?host=pi-1.local&type=raspberry-pi-5&port=" + itoa(devPort)
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": []string{"Bearer ok"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := relayclient.NewWSStreamWithPingInterval(conn, 40*time.Millisecond)
+	defer stream.Close()
+
+	time.Sleep(150 * time.Millisecond)
+	if err := stream.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite failed: %v", err)
+	}
+	time.Sleep(800 * time.Millisecond)
+
+	got, err := io.ReadAll(stream)
+	if err != nil {
+		t.Fatalf("read after backpressured half-close failed: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("backpressured half-close mismatch: got %d bytes want %d bytes", len(got), len(payload))
+	}
+	stream.WaitHalfCloseAck()
+}

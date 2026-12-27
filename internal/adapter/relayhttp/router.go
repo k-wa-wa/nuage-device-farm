@@ -266,6 +266,34 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 	var tcpEOF atomic.Bool
 	var sentHalfClose atomic.Bool
 	var gotClientAck atomic.Bool
+	var ackSent atomic.Bool
+	var ackStartOnce sync.Once
+	// 受信側 goroutine で wsWriteMu.Lock() を待つと下り詰まり中に ping/pong を読めず誤切断されるため、
+	// half-close-ack の送信は別 goroutine に任せる。
+	sendHalfCloseAckAsync := func() {
+		ackStartOnce.Do(func() {
+			copyWG.Add(1)
+			go func() {
+				defer copyWG.Done()
+				wsWriteMu.Lock()
+				if ctx.Err() != nil {
+					wsWriteMu.Unlock()
+					return
+				}
+				_ = wsConn.SetWriteDeadline(time.Time{})
+				werr := wsConn.WriteMessage(websocket.TextMessage, []byte(halfCloseAckControlMsg))
+				wsWriteMu.Unlock()
+				if werr != nil {
+					cancel()
+					return
+				}
+				ackSent.Store(true)
+				if sentHalfClose.Load() && gotClientAck.Load() {
+					cancel()
+				}
+			}()
+		})
+	}
 	copyWG.Add(2)
 
 	// サーバー(WS) -> デバイス(TCP)
@@ -280,7 +308,7 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 			markAlive()
 			if msgType == websocket.TextMessage && string(data) == halfCloseAckControlMsg {
 				gotClientAck.Store(true)
-				if clientHalfClosed.Load() && tcpEOF.Load() {
+				if clientHalfClosed.Load() && tcpEOF.Load() && ackSent.Load() {
 					cancel()
 					return
 				}
@@ -301,14 +329,7 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				clientHalfClosed.Store(true)
-				wsWriteMu.Lock()
-				_ = wsConn.SetWriteDeadline(time.Time{})
-				werr := wsConn.WriteMessage(websocket.TextMessage, []byte(halfCloseAckControlMsg))
-				wsWriteMu.Unlock()
-				if werr != nil || (sentHalfClose.Load() && gotClientAck.Load()) {
-					cancel()
-					return
-				}
+				sendHalfCloseAckAsync()
 				// 片方向終端後も Pong と切断および half-close-ack を検知できるよう ReadMessage を継続する
 				continue
 			}
