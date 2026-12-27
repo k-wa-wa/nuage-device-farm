@@ -33,6 +33,7 @@ type Lease struct {
 	Branch         string
 	RequestedTags  []string
 	CallerSPIFFEID string
+	RequestID      string
 	SecretHash     []byte
 	Status         LeaseStatus
 	EndedReason    LeaseEndedReason
@@ -65,6 +66,7 @@ type QueueEntry struct {
 	Branch           string
 	RequestedTags    []string
 	CallerSPIFFEID   string
+	RequestID        string
 	QueueSecretHash  []byte
 	Status           QueueStatus
 	AssignedDeviceID *string

@@ -20,10 +20,11 @@ const (
 type HealthErrorKind string
 
 const (
-	HealthErrNone        HealthErrorKind = ""
-	HealthErrDNSNotFound HealthErrorKind = "dns_not_found"
-	HealthErrUnreachable HealthErrorKind = "unreachable"
-	HealthErrPolicy      HealthErrorKind = "policy_denied"
+	HealthErrNone             HealthErrorKind = ""
+	HealthErrDNSNotFound      HealthErrorKind = "dns_not_found"
+	HealthErrUnreachable      HealthErrorKind = "unreachable"
+	HealthErrRelayUnavailable HealthErrorKind = "relay_unavailable"
+	HealthErrPolicy           HealthErrorKind = "policy_denied"
 )
 
 // DeviceState は Web UI や一覧 API で表示する総合状態である。

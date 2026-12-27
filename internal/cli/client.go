@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,12 +14,22 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/k-wa-wa/nuage-device-farm/internal/infra/spiffe"
 )
+
+// HalfCloseControlMessage は WebSocket 上で TCP の片方向終端（CloseWrite）を伝える制御テキストである。
+const HalfCloseControlMessage = "half-close"
+
+func newRequestID(prefix string) string {
+	var b [12]byte
+	_, _ = rand.Read(b[:])
+	return prefix + "_" + hex.EncodeToString(b[:])
+}
 
 // 終了コード定義（スクリプト向け）
 const (
@@ -150,12 +162,12 @@ func (c *Client) doJSON(ctx context.Context, method, path string, needAuth bool,
 
 // AcquireResponse は acquire API の応答である。
 type AcquireResponse struct {
-	Status      string         `json:"status"`
-	Lease       *LeaseInfo     `json:"lease,omitempty"`
-	Device      *DeviceInfo    `json:"device,omitempty"`
-	LeaseSecret string         `json:"lease_secret,omitempty"`
-	Queue       *QueueInfo     `json:"queue,omitempty"`
-	QueueSecret string         `json:"queue_secret,omitempty"`
+	Status      string      `json:"status"`
+	Lease       *LeaseInfo  `json:"lease,omitempty"`
+	Device      *DeviceInfo `json:"device,omitempty"`
+	LeaseSecret string      `json:"lease_secret,omitempty"`
+	Queue       *QueueInfo  `json:"queue,omitempty"`
+	QueueSecret string      `json:"queue_secret,omitempty"`
 }
 
 // DeviceInfo は CLI が表示するデバイス情報である。
@@ -224,12 +236,23 @@ type OverviewResponse struct {
 
 // Acquire は貸出を要求する。
 func (c *Client) Acquire(ctx context.Context, app, branch string, tags []string) (AcquireResponse, error) {
+	return c.AcquireWithRequestID(ctx, app, branch, tags, "")
+}
+
+// AcquireWithRequestID は要求 ID 付きで貸出を要求する。
+func (c *Client) AcquireWithRequestID(ctx context.Context, app, branch string, tags []string, requestID string) (AcquireResponse, error) {
 	var out AcquireResponse
-	_, err := c.doJSON(ctx, http.MethodPost, "/api/v1/leases/acquire", true, nil, map[string]any{
+	body := map[string]any{
 		"app":    app,
 		"branch": branch,
 		"tags":   tags,
-	}, &out)
+	}
+	headers := map[string]string{}
+	if requestID != "" {
+		body["request_id"] = requestID
+		headers["X-Request-Id"] = requestID
+	}
+	_, err := c.doJSON(ctx, http.MethodPost, "/api/v1/leases/acquire", true, headers, body, &out)
 	return out, err
 }
 
@@ -246,10 +269,21 @@ func (c *Client) GetQueue(ctx context.Context, queueID, queueSecret string) (Que
 
 // ClaimQueue は割り当て済み順番待ちを貸出として確定する。
 func (c *Client) ClaimQueue(ctx context.Context, queueID, queueSecret string) (AcquireResponse, error) {
+	return c.ClaimQueueWithRequestID(ctx, queueID, queueSecret, "")
+}
+
+// ClaimQueueWithRequestID は要求 ID 付きで割り当て済み順番待ちを貸出として確定する。
+func (c *Client) ClaimQueueWithRequestID(ctx context.Context, queueID, queueSecret, requestID string) (AcquireResponse, error) {
 	var out AcquireResponse
-	_, err := c.doJSON(ctx, http.MethodPost, "/api/v1/queue/"+url.PathEscape(queueID)+"/claim", true, map[string]string{
+	headers := map[string]string{
 		"X-Queue-Secret": queueSecret,
-	}, nil, &out)
+	}
+	var body any
+	if requestID != "" {
+		headers["X-Request-Id"] = requestID
+		body = map[string]string{"request_id": requestID}
+	}
+	_, err := c.doJSON(ctx, http.MethodPost, "/api/v1/queue/"+url.PathEscape(queueID)+"/claim", true, headers, body, &out)
 	return out, err
 }
 
@@ -342,10 +376,15 @@ func (c *Client) DialForwardWS(ctx context.Context, leaseID, secret string, remo
 	return conn, nil
 }
 
+type tcpWriteCloser interface {
+	CloseWrite() error
+}
+
 // BridgeTCPAndWS はローカル TCP 接続と WebSocket 接続のバイト列を双方向に中継する。
 // 背圧による切断を防ぐため、データ読み書きおよび pong 応答には期限を付けない。
 // 送信が詰まっている間に ping が届いても受信を止めないよう、pong 応答は別 goroutine へ逃がし、
 // 送信中であれば省く。
+// TCP の片方向終端（EOF / CloseWrite）は WebSocket の TextMessage 制御フレームで相手へ伝える。
 func BridgeTCPAndWS(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *websocket.Conn) error {
 	bctx, cancel := context.WithCancel(ctx)
 	defer func() {
@@ -369,7 +408,20 @@ func BridgeTCPAndWS(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *web
 	})
 
 	var wsWriteMu sync.Mutex
-	errCh := make(chan error, 2)
+	var tcpEOF atomic.Bool
+	var wsHalfClosed atomic.Bool
+	var firstErrMu sync.Mutex
+	var firstErr error
+	setErr := func(err error) {
+		if err == nil || errors.Is(err, io.EOF) {
+			return
+		}
+		firstErrMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		firstErrMu.Unlock()
+	}
 
 	go func() {
 		for {
@@ -384,6 +436,7 @@ func BridgeTCPAndWS(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *web
 				err := wsConn.WriteControl(websocket.PongMessage, []byte(data), time.Time{})
 				wsWriteMu.Unlock()
 				if err != nil {
+					setErr(err)
 					cancel()
 					return
 				}
@@ -391,8 +444,12 @@ func BridgeTCPAndWS(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *web
 		}
 	}()
 
+	var wg sync.WaitGroup
+	wg.Add(2)
+
 	// TCP -> WS
 	go func() {
+		defer wg.Done()
 		buf := make([]byte, 32*1024)
 		for {
 			n, err := tcpConn.Read(buf)
@@ -402,13 +459,27 @@ func BridgeTCPAndWS(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *web
 				werr := wsConn.WriteMessage(websocket.BinaryMessage, buf[:n])
 				wsWriteMu.Unlock()
 				if werr != nil {
-					errCh <- werr
+					setErr(werr)
 					cancel()
 					return
 				}
 			}
 			if err != nil {
-				errCh <- err
+				if errors.Is(err, io.EOF) {
+					tcpEOF.Store(true)
+					wsWriteMu.Lock()
+					_ = wsConn.SetWriteDeadline(time.Time{})
+					werr := wsConn.WriteMessage(websocket.TextMessage, []byte(HalfCloseControlMessage))
+					wsWriteMu.Unlock()
+					if werr != nil {
+						setErr(werr)
+						cancel()
+					} else if wsHalfClosed.Load() {
+						cancel()
+					}
+					return
+				}
+				setErr(err)
 				cancel()
 				return
 			}
@@ -417,27 +488,55 @@ func BridgeTCPAndWS(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *web
 
 	// WS -> TCP
 	go func() {
+		defer wg.Done()
 		for {
 			msgType, data, err := wsConn.ReadMessage()
 			if err != nil {
-				errCh <- err
+				setErr(err)
 				cancel()
 				return
+			}
+			if wsHalfClosed.Load() {
+				continue
+			}
+			if msgType == websocket.TextMessage && string(data) == HalfCloseControlMessage {
+				wsHalfClosed.Store(true)
+				if wc, ok := tcpConn.(tcpWriteCloser); ok {
+					if werr := wc.CloseWrite(); werr != nil {
+						setErr(werr)
+						cancel()
+						return
+					}
+				}
+				if tcpEOF.Load() {
+					cancel()
+					return
+				}
+				// 片方向終端後も ping 応答と切断検知のため ReadMessage を継続する
+				continue
 			}
 			if msgType != websocket.BinaryMessage || len(data) == 0 {
 				continue
 			}
 			if _, werr := tcpConn.Write(data); werr != nil {
-				errCh <- werr
+				setErr(werr)
 				cancel()
 				return
 			}
 		}
 	}()
 
-	err := <-errCh
-	if errors.Is(err, io.EOF) || errors.Is(bctx.Err(), context.Canceled) {
-		return nil
+	wg.Wait()
+	if errors.Is(bctx.Err(), context.Canceled) {
+		firstErrMu.Lock()
+		err := firstErr
+		firstErrMu.Unlock()
+		if err == nil || errors.Is(ctx.Err(), context.Canceled) {
+			return nil
+		}
+		return err
 	}
-	return err
+	firstErrMu.Lock()
+	defer firstErrMu.Unlock()
+	return firstErr
 }

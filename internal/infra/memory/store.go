@@ -240,6 +240,13 @@ func (ls *LeaseStore) TryAcquire(_ context.Context, in usecase.AcquireTxInput) (
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if in.RequestID != "" {
+		for _, cur := range s.leases {
+			if cur.CallerSPIFFEID == in.CallerSPIFFEID && cur.RequestID == in.RequestID {
+				return usecase.AcquireTxResult{}, fmt.Errorf("%w: 重複する request_id である", domain.ErrConflict)
+			}
+		}
+	}
 	var candidates []domain.Device
 	for _, d := range s.devices {
 		if !d.CanAutoLease() || !d.HasAllTags(in.RequestedTags) {
@@ -281,6 +288,7 @@ func (ls *LeaseStore) TryAcquire(_ context.Context, in usecase.AcquireTxInput) (
 		Branch:         in.Branch,
 		RequestedTags:  append([]string(nil), in.RequestedTags...),
 		CallerSPIFFEID: in.CallerSPIFFEID,
+		RequestID:      in.RequestID,
 		SecretHash:     append([]byte(nil), in.SecretHash...),
 		Status:         domain.LeaseActive,
 		StartedAt:      in.Now,
@@ -516,6 +524,13 @@ func (ls *LeaseStore) queuePositionLocked(q domain.QueueEntry) int {
 func (ls *LeaseStore) Enqueue(_ context.Context, entry domain.QueueEntry) (domain.QueueEntry, int, error) {
 	ls.s.mu.Lock()
 	defer ls.s.mu.Unlock()
+	if entry.RequestID != "" {
+		for _, cur := range ls.s.queue {
+			if cur.CallerSPIFFEID == entry.CallerSPIFFEID && cur.RequestID == entry.RequestID {
+				return domain.QueueEntry{}, 0, fmt.Errorf("%w: 重複する request_id である", domain.ErrConflict)
+			}
+		}
+	}
 	entry.Status = domain.QueueWaiting
 	if entry.HeartbeatAt.IsZero() {
 		entry.HeartbeatAt = entry.CreatedAt
@@ -524,6 +539,59 @@ func (ls *LeaseStore) Enqueue(_ context.Context, entry domain.QueueEntry) (domai
 	entry.RequestedTags = append([]string(nil), entry.RequestedTags...)
 	ls.s.queue[entry.ID] = entry
 	return entry, ls.queuePositionLocked(entry), nil
+}
+
+func (ls *LeaseStore) FindLeaseByRequestID(_ context.Context, callerSPIFFEID, requestID string) (domain.Lease, bool, error) {
+	ls.s.mu.Lock()
+	defer ls.s.mu.Unlock()
+	for _, l := range ls.s.leases {
+		if l.CallerSPIFFEID == callerSPIFFEID && l.RequestID == requestID {
+			return l, true, nil
+		}
+	}
+	return domain.Lease{}, false, nil
+}
+
+func (ls *LeaseStore) RotateLeaseSecret(_ context.Context, leaseID string, newSecretHash []byte, now time.Time) (domain.Lease, error) {
+	ls.s.mu.Lock()
+	defer ls.s.mu.Unlock()
+	l, ok := ls.s.leases[leaseID]
+	if !ok {
+		return domain.Lease{}, domain.ErrNotFound
+	}
+	if !l.IsValidAt(now) {
+		return domain.Lease{}, domain.ErrLeaseExpired
+	}
+	l.SecretHash = append([]byte(nil), newSecretHash...)
+	ls.s.leases[leaseID] = l
+	return l, nil
+}
+
+func (ls *LeaseStore) FindQueueByRequestID(_ context.Context, callerSPIFFEID, requestID string) (domain.QueueEntry, int, bool, error) {
+	ls.s.mu.Lock()
+	defer ls.s.mu.Unlock()
+	for _, q := range ls.s.queue {
+		if q.CallerSPIFFEID == callerSPIFFEID && q.RequestID == requestID {
+			return q, ls.queuePositionLocked(q), true, nil
+		}
+	}
+	return domain.QueueEntry{}, 0, false, nil
+}
+
+func (ls *LeaseStore) RotateQueueSecret(_ context.Context, queueID string, newSecretHash []byte, now time.Time) (domain.QueueEntry, int, error) {
+	ls.s.mu.Lock()
+	defer ls.s.mu.Unlock()
+	q, ok := ls.s.queue[queueID]
+	if !ok {
+		return domain.QueueEntry{}, 0, domain.ErrNotFound
+	}
+	if q.Status != domain.QueueWaiting && q.Status != domain.QueueAssigned {
+		return domain.QueueEntry{}, 0, fmt.Errorf("%w: 順番待ちは既に終了している", domain.ErrConflict)
+	}
+	q.QueueSecretHash = append([]byte(nil), newSecretHash...)
+	q.UpdatedAt = now
+	ls.s.queue[queueID] = q
+	return q, ls.queuePositionLocked(q), nil
 }
 
 func (ls *LeaseStore) GetQueueEntry(_ context.Context, id string) (domain.QueueEntry, int, error) {
@@ -660,7 +728,7 @@ func (ls *LeaseStore) AssignWaitingQueue(_ context.Context, now time.Time, waitT
 	return nil
 }
 
-func (ls *LeaseStore) ClaimAssignedQueue(_ context.Context, queueID string, expectedSecretHash []byte, leaseID string, leaseSecretHash []byte, now time.Time, idleTTL time.Duration) (usecase.AcquireTxResult, error) {
+func (ls *LeaseStore) ClaimAssignedQueue(_ context.Context, queueID string, expectedSecretHash []byte, leaseID string, leaseSecretHash []byte, claimRequestID string, now time.Time, idleTTL time.Duration) (usecase.AcquireTxResult, error) {
 	s := ls.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -670,6 +738,22 @@ func (ls *LeaseStore) ClaimAssignedQueue(_ context.Context, queueID string, expe
 	}
 	if subtle.ConstantTimeCompare(q.QueueSecretHash, expectedSecretHash) != 1 {
 		return usecase.AcquireTxResult{}, domain.ErrForbidden
+	}
+	if q.Status == domain.QueueClaimed && claimRequestID != "" && q.AssignedDeviceID != nil {
+		for id, l := range s.leases {
+			if l.CallerSPIFFEID == q.CallerSPIFFEID && l.RequestID == claimRequestID && l.DeviceID == *q.AssignedDeviceID {
+				if !l.IsValidAt(now) {
+					return usecase.AcquireTxResult{}, domain.ErrLeaseExpired
+				}
+				dev, devOK := s.devices[l.DeviceID]
+				if !devOK {
+					return usecase.AcquireTxResult{}, domain.ErrNotFound
+				}
+				l.SecretHash = append([]byte(nil), leaseSecretHash...)
+				s.leases[id] = l
+				return usecase.AcquireTxResult{Lease: l, Device: dev}, nil
+			}
+		}
 	}
 	if q.Status != domain.QueueAssigned || q.AssignedDeviceID == nil {
 		return usecase.AcquireTxResult{}, fmt.Errorf("%w: まだ割り当てられていない", domain.ErrConflict)
@@ -701,6 +785,7 @@ func (ls *LeaseStore) ClaimAssignedQueue(_ context.Context, queueID string, expe
 		Branch:         q.Branch,
 		RequestedTags:  append([]string(nil), q.RequestedTags...),
 		CallerSPIFFEID: q.CallerSPIFFEID,
+		RequestID:      claimRequestID,
 		SecretHash:     append([]byte(nil), leaseSecretHash...),
 		Status:         domain.LeaseActive,
 		StartedAt:      now,

@@ -270,6 +270,7 @@ func TestEndToEnd_RegisterAcquireForwardRelease(t *testing.T) {
 	}
 	c1, c2 := net.Pipe()
 	bridgeCtx, cancelBridge := context.WithCancel(ctx)
+	defer cancelBridge()
 	bridgeDone := make(chan error, 1)
 	go func() {
 		bridgeDone <- cli.BridgeTCPAndWS(bridgeCtx, c2, wsConn)
@@ -404,7 +405,7 @@ func TestReservationEndsLeaseAndExpiryMarksNeedsAttention(t *testing.T) {
 	if _, err := env.svc.AcknowledgeDevice(ctx, dev.ID); err != nil {
 		t.Fatal(err)
 	}
-	acq3, err := env.svc.ClaimQueueEntry(ctx, caller, acq2.QueueEntry.ID, acq2.QueueSecret)
+	acq3, err := env.svc.ClaimQueueEntry(ctx, caller, acq2.QueueEntry.ID, acq2.QueueSecret, "")
 	if err != nil {
 		t.Fatalf("expected queued entry to be assigned and claimable after acknowledge, got %v", err)
 	}
@@ -526,6 +527,92 @@ func decodeSimple(msg []byte, off int) (string, int, bool) {
 		cur += l
 	}
 	return "", 0, false
+}
+
+func TestEndToEnd_HalfClosePreservesEcho(t *testing.T) {
+	env := setupTestEnv(t)
+	defer env.close()
+
+	ctx := context.Background()
+	if _, err := env.svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name: "pi-hc", Hostname: "fake-pi-1.local", DeviceType: "raspberry-pi-5", Tags: []string{"vertfx-pi"}, Network: "lan",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client, err := cli.NewClient(env.serverURL, env.cliJWTFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acq, err := client.Acquire(ctx, "vertfx", "feat/half-close", []string{"vertfx-pi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = client.Release(ctx, acq.Lease.ID, acq.LeaseSecret)
+	}()
+
+	wsConn, err := client.DialForwardWS(ctx, acq.Lease.ID, acq.LeaseSecret, env.echoPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// TCP 接続（CloseWrite 対応）をローカルに用意して BridgeTCPAndWS に渡す
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	bridgeDone := make(chan error, 1)
+	go func() {
+		srvConn, aerr := ln.Accept()
+		if aerr != nil {
+			bridgeDone <- aerr
+			return
+		}
+		bridgeDone <- cli.BridgeTCPAndWS(ctx, srvConn, wsConn)
+	}()
+
+	tcpClient, err := net.DialTCP("tcp4", nil, ln.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpClient.Close()
+
+	payload := make([]byte, 1024*1024)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+
+	// 1 MiB を書き切って送信側だけ閉じ、応答全量を受け取る
+	writeErrCh := make(chan error, 1)
+	go func() {
+		_, werr := tcpClient.Write(payload)
+		if werr != nil {
+			writeErrCh <- werr
+			return
+		}
+		writeErrCh <- tcpClient.CloseWrite()
+	}()
+
+	got, err := io.ReadAll(tcpClient)
+	if err != nil {
+		t.Fatalf("read failed after half-close: %v", err)
+	}
+	if werr := <-writeErrCh; werr != nil {
+		t.Fatalf("write/half-close failed: %v", werr)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("half-close echo mismatch: got %d bytes want %d bytes", len(got), len(payload))
+	}
+	select {
+	case berr := <-bridgeDone:
+		if berr != nil {
+			t.Fatalf("bridge returned unexpected error: %v", berr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("bridge did not finish after half-close echo completed")
+	}
 }
 
 func buildAResp(txID uint16, name string, ip net.IP) []byte {

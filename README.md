@@ -76,7 +76,15 @@ go run ./cmd/dfarm release <lease_id> --secret <lease_secret> --json
 # Go 単体・依存方向・設定一致・E2E 通しテスト
 go test -race ./...
 
-# バイナリのビルド
+# PostgreSQL 実物試験（initdb/pg_ctl が PATH にある場合は自動で一時 DB を起動する）
+nix shell nixpkgs#postgresql -c env REQUIRE_POSTGRES_TEST=1 go test -race -v ./internal/infra/postgres/...
+
+# 既存の PostgreSQL を使う場合は TEST_POSTGRES_DSN を指定する
+TEST_POSTGRES_DSN="postgres://dfarm:password@127.0.0.1:5432/dfarm_test?sslmode=disable" REQUIRE_POSTGRES_TEST=1 go test -race ./internal/infra/postgres/...
+
+# フォーマット・静的検査・バイナリのビルド
+gofmt -l .
+go vet ./...
 go build ./cmd/server ./cmd/relay ./cmd/dfarm
 
 # フロントエンド型検査・ビルド
@@ -86,6 +94,8 @@ go build ./cmd/server ./cmd/relay ./cmd/dfarm
 kustomize build k8s/overlays/prod | kubeconform -strict -summary
 ./k8s/lint.sh
 ```
+
+`CI` または `REQUIRE_POSTGRES_TEST` が設定されている場合、`TEST_POSTGRES_DSN` も `initdb`/`pg_ctl` も無ければ PostgreSQL 試験はスキップせず失敗にする。
 
 ## 必須設定と環境変数
 

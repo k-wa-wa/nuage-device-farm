@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -392,5 +393,145 @@ func TestForwardSurvivesJWTExpiryAndExitsOnRelease(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("forward did not exit after lease release")
+	}
+}
+
+func TestAcquireWaitRetriesOn502AndRecoversLostClaimResponse(t *testing.T) {
+	url, jwtFile, svc, closeFn := setupCLIServer(t)
+	defer closeFn()
+	ctx := context.Background()
+	caller := domain.CallerIdentity{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}}
+
+	// 台を 1 台借りて塞いでおく
+	holder, err := svc.AcquireLease(ctx, usecase.AcquireInput{App: "vertfx", Branch: "holder", Tags: []string{"vertfx-pi"}, Caller: caller})
+	if err != nil || holder.Queued {
+		t.Fatalf("holder acquire failed: %v", err)
+	}
+
+	var queueGetCount atomic.Int32
+	var claimCount atomic.Int32
+	var releaseTriggered atomic.Bool
+
+	// 1 回目の GET /queue は 502 を返し、1 回目の POST /claim はサーバーへ通した後に応答だけ 502 で潰す
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/queue/") {
+			if queueGetCount.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte("temporary gateway error"))
+				return
+			}
+			// 2 回目以降に holder を返却して順番待ちを assigned にする
+			if releaseTriggered.CompareAndSwap(false, true) {
+				_, _ = svc.ReleaseLease(ctx, caller, holder.Lease.ID, holder.LeaseSecret)
+			}
+		}
+		targetReq, err := http.NewRequestWithContext(r.Context(), r.Method, url+r.URL.RequestURI(), r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		targetReq.Header = r.Header.Clone()
+		resp, err := http.DefaultClient.Do(targetReq)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+
+		// 1 回目の claim はサーバーで成立したまま、応答だけ 502 に差し替える
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/claim") {
+			if claimCount.Add(1) == 1 {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte("lost claim response"))
+				return
+			}
+		}
+		for k, vs := range resp.Header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxy.Close()
+
+	var out, errBuf bytes.Buffer
+	code := cli.Run(ctx, []string{
+		"acquire", "--server", proxy.URL, "--jwt-file", jwtFile,
+		"--app", "vertfx", "--branch", "feat/retry-wait", "--tag", "vertfx-pi",
+		"--wait", "--poll", "30ms", "--json",
+	}, &out, &errBuf)
+	if code != cli.ExitOK {
+		t.Fatalf("expected ExitOK after 502 and lost claim response, got %d stderr=%s", code, errBuf.String())
+	}
+	var got cli.AcquireResponse
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "leased" || got.Lease == nil || got.LeaseSecret == "" {
+		t.Fatalf("expected recovered lease with secret, got %+v", got)
+	}
+	// 受け取った秘密値でそのまま返却できること
+	var relOut, relErr bytes.Buffer
+	if rc := cli.Run(ctx, []string{
+		"release", got.Lease.ID, "--secret", got.LeaseSecret, "--server", url, "--jwt-file", jwtFile,
+	}, &relOut, &relErr); rc != cli.ExitOK {
+		t.Fatalf("release with recovered secret failed: code=%d stderr=%s", rc, relErr.String())
+	}
+	if queueGetCount.Load() < 2 || claimCount.Load() < 2 {
+		t.Fatalf("expected retries to happen: queueGet=%d claim=%d", queueGetCount.Load(), claimCount.Load())
+	}
+}
+
+func TestAcquireWaitCleansUpQueueOnPermanentError(t *testing.T) {
+	url, jwtFile, svc, closeFn := setupCLIServer(t)
+	defer closeFn()
+	ctx := context.Background()
+	caller := domain.CallerIdentity{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}}
+
+	if _, err := svc.AcquireLease(ctx, usecase.AcquireInput{App: "vertfx", Branch: "holder", Tags: []string{"vertfx-pi"}, Caller: caller}); err != nil {
+		t.Fatal(err)
+	}
+
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/queue/") {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"forbidden","code":"forbidden"}`))
+			return
+		}
+		targetReq, _ := http.NewRequestWithContext(r.Context(), r.Method, url+r.URL.RequestURI(), r.Body)
+		targetReq.Header = r.Header.Clone()
+		resp, err := http.DefaultClient.Do(targetReq)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vs := range resp.Header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxy.Close()
+
+	code := cli.Run(ctx, []string{
+		"acquire", "--server", proxy.URL, "--jwt-file", jwtFile,
+		"--app", "vertfx", "--branch", "feat/cleanup", "--tag", "vertfx-pi",
+		"--wait", "--poll", "30ms",
+	}, &bytes.Buffer{}, &bytes.Buffer{})
+	if code != cli.ExitAuth {
+		t.Fatalf("expected ExitAuth (4), got %d", code)
+	}
+	_, qAfter, err := svc.Overview(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(qAfter) != 0 {
+		t.Fatalf("expected queue cleaned up after permanent error, got %d entries", len(qAfter))
 	}
 }

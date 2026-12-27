@@ -418,6 +418,7 @@ func (s *Server) checkDeviceHealth(ctx context.Context, dev domain.Device) domai
 	errKind := domain.HealthErrUnreachable
 	msg := ""
 	if err != nil {
+		errKind = domain.HealthErrRelayUnavailable
 		msg = err.Error()
 	} else if res.Healthy {
 		status = domain.HealthHealthy
@@ -497,10 +498,11 @@ func (s *Server) Reconcile(ctx context.Context) ([]EndedLeaseEvent, error) {
 
 // AcquireInput は貸出要求の入力である。
 type AcquireInput struct {
-	App    string
-	Branch string
-	Tags   []string
-	Caller domain.CallerIdentity
+	App       string
+	Branch    string
+	Tags      []string
+	RequestID string
+	Caller    domain.CallerIdentity
 }
 
 // AcquireOutput は貸出または順番待ち登録の結果である。
@@ -514,8 +516,66 @@ type AcquireOutput struct {
 	QueuePosition int
 }
 
+func (s *Server) tryReplayAcquire(ctx context.Context, caller domain.CallerIdentity, requestID string, now time.Time) (AcquireOutput, bool, error) {
+	if requestID == "" {
+		return AcquireOutput{}, false, nil
+	}
+	l, found, err := s.leases.FindLeaseByRequestID(ctx, caller.SPIFFEID, requestID)
+	if err != nil {
+		return AcquireOutput{}, false, err
+	}
+	if found {
+		if !l.IsValidAt(now) {
+			return AcquireOutput{}, true, fmt.Errorf("%w: 同じ要求 ID の貸出は既に終了している", domain.ErrConflict)
+		}
+		secret, secretHash, err := generateSecret()
+		if err != nil {
+			return AcquireOutput{}, true, err
+		}
+		rotated, err := s.leases.RotateLeaseSecret(ctx, l.ID, secretHash, now)
+		if err != nil {
+			return AcquireOutput{}, true, err
+		}
+		dev, err := s.devices.GetByID(ctx, rotated.DeviceID)
+		if err != nil {
+			return AcquireOutput{}, true, err
+		}
+		return AcquireOutput{
+			Lease:       &rotated,
+			Device:      &dev,
+			LeaseSecret: secret,
+		}, true, nil
+	}
+
+	q, _, qFound, err := s.leases.FindQueueByRequestID(ctx, caller.SPIFFEID, requestID)
+	if err != nil {
+		return AcquireOutput{}, false, err
+	}
+	if qFound {
+		if q.Status != domain.QueueWaiting && q.Status != domain.QueueAssigned {
+			return AcquireOutput{}, true, fmt.Errorf("%w: 同じ要求 ID の順番待ちは既に終了している (%s)", domain.ErrConflict, q.Status)
+		}
+		qSecret, qHash, err := generateSecret()
+		if err != nil {
+			return AcquireOutput{}, true, err
+		}
+		rotated, pos, err := s.leases.RotateQueueSecret(ctx, q.ID, qHash, now)
+		if err != nil {
+			return AcquireOutput{}, true, err
+		}
+		return AcquireOutput{
+			Queued:        true,
+			QueueEntry:    &rotated,
+			QueueSecret:   qSecret,
+			QueuePosition: pos,
+		}, true, nil
+	}
+	return AcquireOutput{}, false, nil
+}
+
 // AcquireLease は要求タグをすべて持つ空き台を 1 台借りる。
 // 空きが無ければ順番待ちへ登録する。
+// RequestID が指定され、同じ呼び出し元からの再送だった場合は既存の貸出または順番待ちを返す（秘密値は再発行する）。
 func (s *Server) AcquireLease(ctx context.Context, in AcquireInput) (AcquireOutput, error) {
 	app := strings.TrimSpace(in.App)
 	branch := strings.TrimSpace(in.Branch)
@@ -525,8 +585,13 @@ func (s *Server) AcquireLease(ctx context.Context, in AcquireInput) (AcquireOutp
 	if !in.Caller.AllowsApp(app) {
 		return AcquireOutput{}, fmt.Errorf("%w: アプリ %q の利用は許可されていない", domain.ErrForbidden, app)
 	}
+	requestID := strings.TrimSpace(in.RequestID)
 	tags := domain.NormalizeTags(in.Tags)
 	now := s.now()
+
+	if replay, ok, err := s.tryReplayAcquire(ctx, in.Caller, requestID, now); ok || err != nil {
+		return replay, err
+	}
 
 	// 先に失効・予約開始を確定しておく
 	s.reconcileBestEffort(ctx)
@@ -541,6 +606,7 @@ func (s *Server) AcquireLease(ctx context.Context, in AcquireInput) (AcquireOutp
 		Branch:         branch,
 		RequestedTags:  tags,
 		CallerSPIFFEID: in.Caller.SPIFFEID,
+		RequestID:      requestID,
 		SecretHash:     secretHash,
 		Now:            now,
 		IdleTTL:        s.idleTTL,
@@ -551,6 +617,11 @@ func (s *Server) AcquireLease(ctx context.Context, in AcquireInput) (AcquireOutp
 			Device:      &res.Device,
 			LeaseSecret: secret,
 		}, nil
+	}
+	if errors.Is(err, domain.ErrConflict) && requestID != "" {
+		if replay, ok, rerr := s.tryReplayAcquire(ctx, in.Caller, requestID, now); ok || rerr != nil {
+			return replay, rerr
+		}
 	}
 	if !errors.Is(err, domain.ErrNoDeviceReady) {
 		return AcquireOutput{}, err
@@ -566,6 +637,7 @@ func (s *Server) AcquireLease(ctx context.Context, in AcquireInput) (AcquireOutp
 		Branch:          branch,
 		RequestedTags:   tags,
 		CallerSPIFFEID:  in.Caller.SPIFFEID,
+		RequestID:       requestID,
 		QueueSecretHash: qHash,
 		Status:          domain.QueueWaiting,
 		HeartbeatAt:     now,
@@ -573,6 +645,11 @@ func (s *Server) AcquireLease(ctx context.Context, in AcquireInput) (AcquireOutp
 		UpdatedAt:       now,
 	})
 	if err != nil {
+		if errors.Is(err, domain.ErrConflict) && requestID != "" {
+			if replay, ok, rerr := s.tryReplayAcquire(ctx, in.Caller, requestID, now); ok || rerr != nil {
+				return replay, rerr
+			}
+		}
 		return AcquireOutput{}, err
 	}
 	return AcquireOutput{
@@ -604,7 +681,8 @@ func (s *Server) GetQueueStatus(ctx context.Context, caller domain.CallerIdentit
 }
 
 // ClaimQueueEntry は割り当て済みの順番待ちを実貸出へ確定し、秘密値を返す。
-func (s *Server) ClaimQueueEntry(ctx context.Context, caller domain.CallerIdentity, queueID, queueSecret string) (AcquireOutput, error) {
+// claimRequestID が指定された場合、応答喪失後の同一要求による再送で貸出の秘密値を再発行して返す。
+func (s *Server) ClaimQueueEntry(ctx context.Context, caller domain.CallerIdentity, queueID, queueSecret, claimRequestID string) (AcquireOutput, error) {
 	q, _, err := s.leases.GetQueueEntry(ctx, queueID)
 	if err != nil {
 		return AcquireOutput{}, err
@@ -617,7 +695,7 @@ func (s *Server) ClaimQueueEntry(ctx context.Context, caller domain.CallerIdenti
 	if err != nil {
 		return AcquireOutput{}, err
 	}
-	res, err := s.leases.ClaimAssignedQueue(ctx, queueID, qHash, newID("lease"), leaseHash, s.now(), s.idleTTL)
+	res, err := s.leases.ClaimAssignedQueue(ctx, queueID, qHash, newID("lease"), leaseHash, strings.TrimSpace(claimRequestID), s.now(), s.idleTTL)
 	if err != nil {
 		return AcquireOutput{}, err
 	}
@@ -788,6 +866,7 @@ func (s *Server) OpenForward(
 		touched   bool
 		lastTouch time.Time
 	)
+	const touchActivityTimeout = 5 * time.Second
 	touch := func() {
 		t := s.now()
 		touchMu.Lock()
@@ -798,8 +877,14 @@ func (s *Server) OpenForward(
 		touched = true
 		lastTouch = t
 		touchMu.Unlock()
-		if err := s.leases.TouchActivity(context.Background(), leaseID, t, s.idleTTL); err != nil {
-			s.hub.Disconnect(leaseID)
+		touchCtx, touchCancel := context.WithTimeout(context.Background(), touchActivityTimeout)
+		defer touchCancel()
+		if err := s.leases.TouchActivity(touchCtx, leaseID, t, s.idleTTL); err != nil {
+			if errors.Is(err, domain.ErrLeaseExpired) || errors.Is(err, domain.ErrNotFound) {
+				s.hub.Disconnect(leaseID)
+				return
+			}
+			s.logger.Warn("貸出の最終操作時刻の更新に失敗した（接続は維持する）", "lease_id", leaseID, "err", err)
 		}
 	}
 
@@ -844,6 +929,9 @@ func (s *Server) CreateReservation(ctx context.Context, in ReservationInput) (do
 	case domain.ReservationWindow:
 		if in.EndsAt == nil || !in.EndsAt.After(startsAt) {
 			return domain.Reservation{}, fmt.Errorf("%w: 終了時刻は開始時刻より後である必要がある", domain.ErrInvalidInput)
+		}
+		if !in.EndsAt.After(now) {
+			return domain.Reservation{}, fmt.Errorf("%w: 過去の時間帯は予約できない", domain.ErrInvalidInput)
 		}
 		t := *in.EndsAt
 		endsAt = &t

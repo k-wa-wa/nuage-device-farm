@@ -84,6 +84,8 @@ function healthErrorLabel(kind: string): string {
   switch (kind) {
     case 'dns_not_found':
       return '名前が引けません'
+    case 'relay_unavailable':
+      return '中継役に接続できません'
     case 'policy_denied':
       return '許可範囲外です'
     case 'unreachable':

@@ -54,6 +54,7 @@ type AcquireTxInput struct {
 	Branch         string
 	RequestedTags  []string
 	CallerSPIFFEID string
+	RequestID      string
 	SecretHash     []byte
 	Now            time.Time
 	IdleTTL        time.Duration
@@ -80,10 +81,14 @@ type LeaseRepository interface {
 
 	Enqueue(ctx context.Context, entry domain.QueueEntry) (domain.QueueEntry, int, error)
 	GetQueueEntry(ctx context.Context, id string) (domain.QueueEntry, int, error)
+	FindLeaseByRequestID(ctx context.Context, callerSPIFFEID, requestID string) (domain.Lease, bool, error)
+	RotateLeaseSecret(ctx context.Context, leaseID string, newSecretHash []byte, now time.Time) (domain.Lease, error)
+	FindQueueByRequestID(ctx context.Context, callerSPIFFEID, requestID string) (domain.QueueEntry, int, bool, error)
+	RotateQueueSecret(ctx context.Context, queueID string, newSecretHash []byte, now time.Time) (domain.QueueEntry, int, error)
 	TouchQueueHeartbeat(ctx context.Context, queueID string, now time.Time) error
 	ListWaitingQueue(ctx context.Context) ([]domain.QueueEntry, error)
 	AssignWaitingQueue(ctx context.Context, now time.Time, waitTTL, claimTTL time.Duration) error
-	ClaimAssignedQueue(ctx context.Context, queueID string, expectedSecretHash []byte, leaseID string, leaseSecretHash []byte, now time.Time, idleTTL time.Duration) (AcquireTxResult, error)
+	ClaimAssignedQueue(ctx context.Context, queueID string, expectedSecretHash []byte, leaseID string, leaseSecretHash []byte, claimRequestID string, now time.Time, idleTTL time.Duration) (AcquireTxResult, error)
 	CancelQueueEntry(ctx context.Context, queueID string, expectedSecretHash []byte, now time.Time) error
 	ForceCancelQueueEntry(ctx context.Context, queueID string, now time.Time) error
 }

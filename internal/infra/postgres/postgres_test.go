@@ -36,6 +36,9 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 		initdb, err1 := exec.LookPath("initdb")
 		pgCtl, err2 := exec.LookPath("pg_ctl")
 		if err1 != nil || err2 != nil {
+			if os.Getenv("CI") != "" || os.Getenv("REQUIRE_POSTGRES_TEST") != "" {
+				t.Fatalf("CI/必須実行なのに TEST_POSTGRES_DSN も initdb/pg_ctl も無い: err1=%v err2=%v", err1, err2)
+			}
 			t.Skip("TEST_POSTGRES_DSN も initdb/pg_ctl も無いため PostgreSQL 実物試験をスキップする")
 		}
 		tmp := t.TempDir()
@@ -335,7 +338,7 @@ func TestPostgresClaimRejectsActiveReservation(t *testing.T) {
 	}
 
 	h.clock.Advance(2 * time.Second) // 予約開始の 1 秒後
-	if _, err := h.svc.ClaimQueueEntry(ctx, h.caller, queued.QueueEntry.ID, queued.QueueSecret); err == nil {
+	if _, err := h.svc.ClaimQueueEntry(ctx, h.caller, queued.QueueEntry.ID, queued.QueueSecret, ""); err == nil {
 		t.Fatal("expected ClaimQueueEntry to fail during active reservation")
 	}
 	q, _, err := h.leaseRep.GetQueueEntry(ctx, queued.QueueEntry.ID)
@@ -396,7 +399,7 @@ func TestPostgresDisableAndExpiryMarkNeedsAttentionAndUpdateBlockedWhileLeased(t
 	if _, err := h.svc.AcknowledgeDevice(ctx, dev.ID); err != nil {
 		t.Fatal(err)
 	}
-	claimed, err := h.svc.ClaimQueueEntry(ctx, h.caller, blocked.QueueEntry.ID, blocked.QueueSecret)
+	claimed, err := h.svc.ClaimQueueEntry(ctx, h.caller, blocked.QueueEntry.ID, blocked.QueueSecret, "")
 	if err != nil {
 		t.Fatalf("expected claim to succeed after acknowledge, got %v", err)
 	}
@@ -500,7 +503,112 @@ func TestPostgresIdleTimeoutExpiryMarksNeedsAttention(t *testing.T) {
 	if _, err := h.svc.AcknowledgeDevice(ctx, dev.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.svc.ClaimQueueEntry(ctx, h.caller, blocked.QueueEntry.ID, blocked.QueueSecret); err != nil {
+	if _, err := h.svc.ClaimQueueEntry(ctx, h.caller, blocked.QueueEntry.ID, blocked.QueueSecret, ""); err != nil {
 		t.Fatalf("expected claim to succeed after acknowledge, got %v", err)
+	}
+}
+
+func TestPostgresRowLockDoesNotCauseFalseQueue(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	dev, err := h.svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name: "pi-lock", Hostname: "pi-lock.local", DeviceType: "raspberry-pi-5", Tags: []string{"vertfx-pi"}, Network: "lan",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 別トランザクションで死活監視更新相当の一時的な行ロックを取る
+	lockTx, err := h.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lockedID string
+	if err := lockTx.QueryRow(ctx, `SELECT id FROM devices WHERE id = $1 FOR UPDATE`, dev.ID).Scan(&lockedID); err != nil {
+		_ = lockTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+
+	// 150ms 後にロックを解放する（500ms lock_timeout より十分に短い）
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_ = lockTx.Commit(ctx)
+	}()
+
+	acq, err := h.svc.AcquireLease(ctx, usecase.AcquireInput{
+		App: "vertfx", Branch: "feat/lock-wait", Tags: []string{"vertfx-pi"}, Caller: h.caller,
+	})
+	if err != nil {
+		t.Fatalf("AcquireLease failed: %v", err)
+	}
+	if acq.Queued || acq.Lease == nil || acq.Lease.DeviceID != dev.ID {
+		t.Fatalf("expected available device to be leased after brief row lock, got queued=%v lease=%+v", acq.Queued, acq.Lease)
+	}
+}
+
+func TestPostgresRequestIDIdempotentAcquireAndClaim(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	if _, err := h.svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name: "pi-idem", Hostname: "pi-idem.local", DeviceType: "raspberry-pi-5", Tags: []string{"vertfx-pi"}, Network: "lan",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. acquire の再送は同じ貸出を返し、新しい秘密値へ更新される
+	acq1, err := h.svc.AcquireLease(ctx, usecase.AcquireInput{
+		App: "vertfx", Branch: "feat/idem", Tags: []string{"vertfx-pi"}, RequestID: "acq_test_1", Caller: h.caller,
+	})
+	if err != nil || acq1.Queued {
+		t.Fatalf("first acquire failed: queued=%v err=%v", acq1.Queued, err)
+	}
+	acq2, err := h.svc.AcquireLease(ctx, usecase.AcquireInput{
+		App: "vertfx", Branch: "feat/idem", Tags: []string{"vertfx-pi"}, RequestID: "acq_test_1", Caller: h.caller,
+	})
+	if err != nil || acq2.Queued {
+		t.Fatalf("replay acquire failed: queued=%v err=%v", acq2.Queued, err)
+	}
+	if acq2.Lease.ID != acq1.Lease.ID {
+		t.Fatalf("expected same lease ID on replay, got %s vs %s", acq2.Lease.ID, acq1.Lease.ID)
+	}
+	if acq2.LeaseSecret == acq1.LeaseSecret {
+		t.Fatal("expected rotated lease secret on replay")
+	}
+
+	// 2. 空きが無いときの acquire 再送も同じ順番待ちを返す
+	q1, err := h.svc.AcquireLease(ctx, usecase.AcquireInput{
+		App: "vertfx", Branch: "feat/q-idem", Tags: []string{"vertfx-pi"}, RequestID: "acq_q_1", Caller: h.caller,
+	})
+	if err != nil || !q1.Queued {
+		t.Fatalf("expected queued, got queued=%v err=%v", q1.Queued, err)
+	}
+	q2, err := h.svc.AcquireLease(ctx, usecase.AcquireInput{
+		App: "vertfx", Branch: "feat/q-idem", Tags: []string{"vertfx-pi"}, RequestID: "acq_q_1", Caller: h.caller,
+	})
+	if err != nil || !q2.Queued || q2.QueueEntry.ID != q1.QueueEntry.ID {
+		t.Fatalf("expected same queue entry on replay, got %+v err=%v", q2, err)
+	}
+
+	// 3. 返却後、claim の応答喪失を模擬して同じ claim request_id で再送すると貸出を取り戻せる
+	if _, err := h.svc.ReleaseLease(ctx, h.caller, acq2.Lease.ID, acq2.LeaseSecret); err != nil {
+		t.Fatal(err)
+	}
+	c1, err := h.svc.ClaimQueueEntry(ctx, h.caller, q2.QueueEntry.ID, q2.QueueSecret, "clm_test_1")
+	if err != nil {
+		t.Fatalf("first claim failed: %v", err)
+	}
+	c2, err := h.svc.ClaimQueueEntry(ctx, h.caller, q2.QueueEntry.ID, q2.QueueSecret, "clm_test_1")
+	if err != nil {
+		t.Fatalf("replay claim failed: %v", err)
+	}
+	if c2.Lease.ID != c1.Lease.ID || c2.LeaseSecret == c1.LeaseSecret {
+		t.Fatalf("expected same lease with rotated secret on claim replay, got %s/%s vs %s/%s",
+			c2.Lease.ID, c2.LeaseSecret, c1.Lease.ID, c1.LeaseSecret)
+	}
+	// 別 request_id での再 claim は 409 相当エラーになる
+	if _, err := h.svc.ClaimQueueEntry(ctx, h.caller, q2.QueueEntry.ID, q2.QueueSecret, "clm_other"); err == nil {
+		t.Fatal("expected different claim request_id to be rejected")
 	}
 }

@@ -22,11 +22,11 @@ import (
 
 // Client は予約サーバーから中継役（egress-gateway）へ接続するクライアントである。
 type Client struct {
-	policy        domain.Policy
-	jwtFile       string
-	overrideURL   string
-	httpClient    *http.Client
-	wsDialer      *websocket.Dialer
+	policy      domain.Policy
+	jwtFile     string
+	overrideURL string
+	httpClient  *http.Client
+	wsDialer    *websocket.Dialer
 }
 
 // NewClient は中継役クライアントを生成する。
@@ -207,11 +207,16 @@ func (c *Client) DialForward(ctx context.Context, network, hostname, deviceType 
 	return NewWSStream(conn), nil
 }
 
+// HalfCloseControlMessage は WebSocket 上で TCP の片方向終端（CloseWrite）を伝える制御テキストである。
+const HalfCloseControlMessage = "half-close"
+
 // WSStream は WebSocket 接続を io.ReadWriteCloser として扱う。
+// CloseWrite にも対応し、片方向終端を相手側へ伝える。
 type WSStream struct {
 	conn      *websocket.Conn
 	mu        sync.Mutex
 	reader    io.Reader
+	eof       bool
 	pongCh    chan string
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -257,11 +262,22 @@ func NewWSStream(conn *websocket.Conn) *WSStream {
 }
 
 func (s *WSStream) Read(p []byte) (int, error) {
+	if s.eof {
+		return 0, io.EOF
+	}
 	for {
 		if s.reader == nil {
 			msgType, r, err := s.conn.NextReader()
 			if err != nil {
 				return 0, err
+			}
+			if msgType == websocket.TextMessage {
+				ctrl, err := io.ReadAll(io.LimitReader(r, 64))
+				if err == nil && string(ctrl) == HalfCloseControlMessage {
+					s.eof = true
+					return 0, io.EOF
+				}
+				continue
 			}
 			if msgType != websocket.BinaryMessage {
 				continue
@@ -288,6 +304,14 @@ func (s *WSStream) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	return len(p), nil
+}
+
+// CloseWrite は送信側の終端（TCP FIN 相当）を WebSocket の制御テキストで伝える。
+func (s *WSStream) CloseWrite() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.conn.SetWriteDeadline(time.Time{})
+	return s.conn.WriteMessage(websocket.TextMessage, []byte(HalfCloseControlMessage))
 }
 
 // Close は送信側のロック (s.mu) を待たず即座に下位接続を閉じ、詰まった Write を解除する。

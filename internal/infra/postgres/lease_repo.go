@@ -5,9 +5,11 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/k-wa-wa/nuage-device-farm/internal/domain"
@@ -24,7 +26,7 @@ func NewLeaseRepo(pool *pgxpool.Pool) *LeaseRepo {
 	return &LeaseRepo{pool: pool}
 }
 
-const leaseColumns = `id, device_id, app, branch, requested_tags, caller_spiffe_id, secret_hash, status, ended_reason, started_at, last_activity_at, expires_at, ended_at`
+const leaseColumns = `id, device_id, app, branch, requested_tags, caller_spiffe_id, request_id, secret_hash, status, ended_reason, started_at, last_activity_at, expires_at, ended_at`
 
 func scanLease(row interface{ Scan(dest ...any) error }) (domain.Lease, error) {
 	var (
@@ -34,7 +36,7 @@ func scanLease(row interface{ Scan(dest ...any) error }) (domain.Lease, error) {
 	)
 	err := row.Scan(
 		&l.ID, &l.DeviceID, &l.App, &l.Branch, &l.RequestedTags,
-		&l.CallerSPIFFEID, &l.SecretHash, &status, &reason,
+		&l.CallerSPIFFEID, &l.RequestID, &l.SecretHash, &status, &reason,
 		&l.StartedAt, &l.LastActivityAt, &l.ExpiresAt, &l.EndedAt,
 	)
 	if err != nil {
@@ -48,7 +50,7 @@ func scanLease(row interface{ Scan(dest ...any) error }) (domain.Lease, error) {
 	return l, nil
 }
 
-const queueColumns = `id, app, branch, requested_tags, caller_spiffe_id, queue_secret_hash, status, assigned_device_id, heartbeat_at, claim_expires_at, created_at, updated_at`
+const queueColumns = `id, app, branch, requested_tags, caller_spiffe_id, request_id, queue_secret_hash, status, assigned_device_id, heartbeat_at, claim_expires_at, created_at, updated_at`
 
 func scanQueueEntry(row interface{ Scan(dest ...any) error }) (domain.QueueEntry, error) {
 	var (
@@ -57,7 +59,7 @@ func scanQueueEntry(row interface{ Scan(dest ...any) error }) (domain.QueueEntry
 	)
 	err := row.Scan(
 		&q.ID, &q.App, &q.Branch, &q.RequestedTags,
-		&q.CallerSPIFFEID, &q.QueueSecretHash, &status,
+		&q.CallerSPIFFEID, &q.RequestID, &q.QueueSecretHash, &status,
 		&q.AssignedDeviceID, &q.HeartbeatAt, &q.ClaimExpiresAt,
 		&q.CreatedAt, &q.UpdatedAt,
 	)
@@ -90,10 +92,46 @@ func hasActiveReservationTx(ctx context.Context, tx pgx.Tx, deviceID string, now
 	return exists, err
 }
 
+func checkLockedDeviceAvailableTx(ctx context.Context, tx pgx.Tx, devID string, now time.Time) (bool, error) {
+	// ここから先は devices 行の排他ロック保持下で新しい文を実行し、最新コミット状態を読む
+	leased, err := hasActiveLeaseTx(ctx, tx, devID)
+	if err != nil {
+		return false, err
+	}
+	if leased {
+		return false, nil
+	}
+	reserved, err := hasActiveReservationTx(ctx, tx, devID, now)
+	if err != nil {
+		return false, err
+	}
+	if reserved {
+		return false, nil
+	}
+	// 期限切れの assigned 割当があればここで失効させて台を解放する
+	if _, err := tx.Exec(ctx, `
+		UPDATE wait_queue
+		SET status = 'expired', assigned_device_id = NULL, claim_expires_at = NULL, updated_at = $2
+		WHERE assigned_device_id = $1
+		  AND status = 'assigned'
+		  AND claim_expires_at IS NOT NULL
+		  AND claim_expires_at <= $2
+	`, devID, now); err != nil {
+		return false, err
+	}
+	var assigned bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM wait_queue WHERE assigned_device_id = $1 AND status = 'assigned')
+	`, devID).Scan(&assigned); err != nil {
+		return false, err
+	}
+	return !assigned, nil
+}
+
 // tryLockAvailableDeviceTx は候補台を順番にロックし、ロック取得後に新しい文で
 // 貸出・予約・割当を確かめ直して空き台を 1 台返す。
-// PostgreSQL の READ COMMITTED では SKIP LOCKED と NOT EXISTS を 1 文に混ぜると
-// 文開始時点のスナップショットで判定されるため、必ずロック後に再確認する。
+// 1 周目は SKIP LOCKED で競合の無い台を優先し、すべて飛ばされた場合のみ
+// 死活監視などの一時的な行ロックを短い期限付きで待って取り直す。
 func tryLockAvailableDeviceTx(ctx context.Context, tx pgx.Tx, requiredTags []string, now time.Time) (domain.Device, bool, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT d.id
@@ -124,6 +162,7 @@ func tryLockAvailableDeviceTx(ctx context.Context, tx pgx.Tx, requiredTags []str
 		return domain.Device{}, false, err
 	}
 
+	var skippedIDs []string
 	for _, id := range candidateIDs {
 		dev, err := scanDevice(tx.QueryRow(ctx, `
 			SELECT `+deviceColumns+`
@@ -136,48 +175,71 @@ func tryLockAvailableDeviceTx(ctx context.Context, tx pgx.Tx, requiredTags []str
 			FOR UPDATE SKIP LOCKED
 		`, id, requiredTags))
 		if errors.Is(err, pgx.ErrNoRows) {
+			skippedIDs = append(skippedIDs, id)
 			continue
 		}
 		if err != nil {
 			return domain.Device{}, false, err
 		}
+		ok, err := checkLockedDeviceAvailableTx(ctx, tx, dev.ID, now)
+		if err != nil {
+			return domain.Device{}, false, err
+		}
+		if ok {
+			return dev, true, nil
+		}
+	}
 
-		// ここから先は devices 行の排他ロック保持下で新しい文を実行し、最新コミット状態を読む
-		leased, err := hasActiveLeaseTx(ctx, tx, dev.ID)
+	if len(skippedIDs) == 0 {
+		return domain.Device{}, false, nil
+	}
+
+	// 1 周目で SKIP LOCKED が飛ばした候補に対し、短い期限付きでロックを待って確かめ直す。
+	// デッドロック確率を下げるため ID 昇順で試す。
+	slices.Sort(skippedIDs)
+	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '500ms'`); err != nil {
+		return domain.Device{}, false, err
+	}
+	defer func() {
+		_, _ = tx.Exec(ctx, `SET LOCAL lock_timeout = DEFAULT`)
+	}()
+
+	for _, id := range skippedIDs {
+		if _, err := tx.Exec(ctx, `SAVEPOINT try_lock_dev`); err != nil {
+			return domain.Device{}, false, err
+		}
+		dev, err := scanDevice(tx.QueryRow(ctx, `
+			SELECT `+deviceColumns+`
+			FROM devices
+			WHERE id = $1
+			  AND disabled = FALSE
+			  AND needs_attention = FALSE
+			  AND health_status = 'healthy'
+			  AND tags @> $2::text[]
+			FOR UPDATE
+		`, id, requiredTags))
+		if err != nil {
+			_, _ = tx.Exec(ctx, `ROLLBACK TO SAVEPOINT try_lock_dev`)
+			_, _ = tx.Exec(ctx, `RELEASE SAVEPOINT try_lock_dev`)
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "40P01") {
+				continue
+			}
+			return domain.Device{}, false, err
+		}
+		if _, err := tx.Exec(ctx, `RELEASE SAVEPOINT try_lock_dev`); err != nil {
+			return domain.Device{}, false, err
+		}
+		ok, err := checkLockedDeviceAvailableTx(ctx, tx, dev.ID, now)
 		if err != nil {
 			return domain.Device{}, false, err
 		}
-		if leased {
-			continue
+		if ok {
+			return dev, true, nil
 		}
-		reserved, err := hasActiveReservationTx(ctx, tx, dev.ID, now)
-		if err != nil {
-			return domain.Device{}, false, err
-		}
-		if reserved {
-			continue
-		}
-		// 期限切れの assigned 割当があればここで失効させて台を解放する
-		if _, err := tx.Exec(ctx, `
-			UPDATE wait_queue
-			SET status = 'expired', assigned_device_id = NULL, claim_expires_at = NULL, updated_at = $2
-			WHERE assigned_device_id = $1
-			  AND status = 'assigned'
-			  AND claim_expires_at IS NOT NULL
-			  AND claim_expires_at <= $2
-		`, dev.ID, now); err != nil {
-			return domain.Device{}, false, err
-		}
-		var assigned bool
-		if err := tx.QueryRow(ctx, `
-			SELECT EXISTS(SELECT 1 FROM wait_queue WHERE assigned_device_id = $1 AND status = 'assigned')
-		`, dev.ID).Scan(&assigned); err != nil {
-			return domain.Device{}, false, err
-		}
-		if assigned {
-			continue
-		}
-		return dev, true, nil
 	}
 	return domain.Device{}, false, nil
 }
@@ -225,10 +287,10 @@ func (r *LeaseRepo) TryAcquire(ctx context.Context, in usecase.AcquireTxInput) (
 
 	lrow := tx.QueryRow(ctx, `
 		INSERT INTO leases (`+leaseColumns+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NULL)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NULL)
 		RETURNING `+leaseColumns,
 		in.LeaseID, dev.ID, in.App, in.Branch, in.RequestedTags,
-		in.CallerSPIFFEID, in.SecretHash, string(domain.LeaseActive), string(domain.LeaseEndNone),
+		in.CallerSPIFFEID, in.RequestID, in.SecretHash, string(domain.LeaseActive), string(domain.LeaseEndNone),
 		in.Now, in.Now, expiresAt,
 	)
 	lease, err := scanLease(lrow)
@@ -574,15 +636,15 @@ func (r *LeaseRepo) Enqueue(ctx context.Context, entry domain.QueueEntry) (domai
 	}
 	row := tx.QueryRow(ctx, `
 		INSERT INTO wait_queue (`+queueColumns+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,NULL,$8,NULL,$9,$10)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL,$9,NULL,$10,$11)
 		RETURNING `+queueColumns,
 		entry.ID, entry.App, entry.Branch, entry.RequestedTags,
-		entry.CallerSPIFFEID, entry.QueueSecretHash, string(domain.QueueWaiting),
+		entry.CallerSPIFFEID, entry.RequestID, entry.QueueSecretHash, string(domain.QueueWaiting),
 		hb, entry.CreatedAt, entry.UpdatedAt,
 	)
 	out, err := scanQueueEntry(row)
 	if err != nil {
-		return domain.QueueEntry{}, 0, err
+		return domain.QueueEntry{}, 0, mapPGError(err)
 	}
 	var pos int
 	if err := tx.QueryRow(ctx, `
@@ -746,7 +808,109 @@ func (r *LeaseRepo) AssignWaitingQueue(ctx context.Context, now time.Time, waitT
 	return tx.Commit(ctx)
 }
 
-func (r *LeaseRepo) ClaimAssignedQueue(ctx context.Context, queueID string, expectedSecretHash []byte, leaseID string, leaseSecretHash []byte, now time.Time, idleTTL time.Duration) (usecase.AcquireTxResult, error) {
+func (r *LeaseRepo) FindLeaseByRequestID(ctx context.Context, callerSPIFFEID, requestID string) (domain.Lease, bool, error) {
+	row := r.pool.QueryRow(ctx, `
+		SELECT `+leaseColumns+` FROM leases
+		WHERE caller_spiffe_id = $1 AND request_id = $2
+	`, callerSPIFFEID, requestID)
+	l, err := scanLease(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Lease{}, false, nil
+	}
+	if err != nil {
+		return domain.Lease{}, false, err
+	}
+	return l, true, nil
+}
+
+func (r *LeaseRepo) RotateLeaseSecret(ctx context.Context, leaseID string, newSecretHash []byte, now time.Time) (domain.Lease, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return domain.Lease{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	l, err := scanLease(tx.QueryRow(ctx, `SELECT `+leaseColumns+` FROM leases WHERE id = $1 FOR UPDATE`, leaseID))
+	if err != nil {
+		return domain.Lease{}, mapPGError(err)
+	}
+	if !l.IsValidAt(now) {
+		return domain.Lease{}, domain.ErrLeaseExpired
+	}
+	updated, err := scanLease(tx.QueryRow(ctx, `
+		UPDATE leases SET secret_hash = $2 WHERE id = $1 RETURNING `+leaseColumns,
+		leaseID, newSecretHash,
+	))
+	if err != nil {
+		return domain.Lease{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Lease{}, err
+	}
+	return updated, nil
+}
+
+func (r *LeaseRepo) FindQueueByRequestID(ctx context.Context, callerSPIFFEID, requestID string) (domain.QueueEntry, int, bool, error) {
+	row := r.pool.QueryRow(ctx, `
+		SELECT `+queueColumns+` FROM wait_queue
+		WHERE caller_spiffe_id = $1 AND request_id = $2
+	`, callerSPIFFEID, requestID)
+	q, err := scanQueueEntry(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.QueueEntry{}, 0, false, nil
+	}
+	if err != nil {
+		return domain.QueueEntry{}, 0, false, err
+	}
+	pos := 0
+	if q.Status == domain.QueueWaiting {
+		if err := r.pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM wait_queue
+			WHERE status = 'waiting' AND (created_at < $1 OR (created_at = $1 AND id <= $2))
+		`, q.CreatedAt, q.ID).Scan(&pos); err != nil {
+			return domain.QueueEntry{}, 0, false, err
+		}
+	}
+	return q, pos, true, nil
+}
+
+func (r *LeaseRepo) RotateQueueSecret(ctx context.Context, queueID string, newSecretHash []byte, now time.Time) (domain.QueueEntry, int, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return domain.QueueEntry{}, 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	q, err := scanQueueEntry(tx.QueryRow(ctx, `SELECT `+queueColumns+` FROM wait_queue WHERE id = $1 FOR UPDATE`, queueID))
+	if err != nil {
+		return domain.QueueEntry{}, 0, mapPGError(err)
+	}
+	if q.Status != domain.QueueWaiting && q.Status != domain.QueueAssigned {
+		return domain.QueueEntry{}, 0, fmt.Errorf("%w: 順番待ちは既に終了している", domain.ErrConflict)
+	}
+	updated, err := scanQueueEntry(tx.QueryRow(ctx, `
+		UPDATE wait_queue SET queue_secret_hash = $2, updated_at = $3 WHERE id = $1 RETURNING `+queueColumns,
+		queueID, newSecretHash, now,
+	))
+	if err != nil {
+		return domain.QueueEntry{}, 0, err
+	}
+	pos := 0
+	if updated.Status == domain.QueueWaiting {
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(*) FROM wait_queue
+			WHERE status = 'waiting' AND (created_at < $1 OR (created_at = $1 AND id <= $2))
+		`, updated.CreatedAt, updated.ID).Scan(&pos); err != nil {
+			return domain.QueueEntry{}, 0, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.QueueEntry{}, 0, err
+	}
+	return updated, pos, nil
+}
+
+func (r *LeaseRepo) ClaimAssignedQueue(ctx context.Context, queueID string, expectedSecretHash []byte, leaseID string, leaseSecretHash []byte, claimRequestID string, now time.Time, idleTTL time.Duration) (usecase.AcquireTxResult, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return usecase.AcquireTxResult{}, err
@@ -759,6 +923,36 @@ func (r *LeaseRepo) ClaimAssignedQueue(ctx context.Context, queueID string, expe
 	}
 	if subtle.ConstantTimeCompare(q.QueueSecretHash, expectedSecretHash) != 1 {
 		return usecase.AcquireTxResult{}, domain.ErrForbidden
+	}
+	if q.Status == domain.QueueClaimed && claimRequestID != "" && q.AssignedDeviceID != nil {
+		existing, lerr := scanLease(tx.QueryRow(ctx, `
+			SELECT `+leaseColumns+` FROM leases
+			WHERE caller_spiffe_id = $1 AND request_id = $2 AND device_id = $3
+			FOR UPDATE
+		`, q.CallerSPIFFEID, claimRequestID, *q.AssignedDeviceID))
+		if lerr == nil {
+			if !existing.IsValidAt(now) {
+				return usecase.AcquireTxResult{}, domain.ErrLeaseExpired
+			}
+			dev, derr := scanDevice(tx.QueryRow(ctx, `SELECT `+deviceColumns+` FROM devices WHERE id = $1`, existing.DeviceID))
+			if derr != nil {
+				return usecase.AcquireTxResult{}, mapPGError(derr)
+			}
+			updated, uerr := scanLease(tx.QueryRow(ctx, `
+				UPDATE leases SET secret_hash = $2 WHERE id = $1 RETURNING `+leaseColumns,
+				existing.ID, leaseSecretHash,
+			))
+			if uerr != nil {
+				return usecase.AcquireTxResult{}, uerr
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return usecase.AcquireTxResult{}, err
+			}
+			return usecase.AcquireTxResult{Lease: updated, Device: dev}, nil
+		}
+		if !errors.Is(lerr, pgx.ErrNoRows) {
+			return usecase.AcquireTxResult{}, lerr
+		}
 	}
 	if q.Status != domain.QueueAssigned || q.AssignedDeviceID == nil {
 		return usecase.AcquireTxResult{}, fmt.Errorf("%w: まだ割り当てられていない", domain.ErrConflict)
@@ -810,10 +1004,10 @@ func (r *LeaseRepo) ClaimAssignedQueue(ctx context.Context, queueID string, expe
 
 	lease, err := scanLease(tx.QueryRow(ctx, `
 		INSERT INTO leases (`+leaseColumns+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NULL)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NULL)
 		RETURNING `+leaseColumns,
 		leaseID, dev.ID, q.App, q.Branch, q.RequestedTags,
-		q.CallerSPIFFEID, leaseSecretHash, string(domain.LeaseActive), string(domain.LeaseEndNone),
+		q.CallerSPIFFEID, claimRequestID, leaseSecretHash, string(domain.LeaseActive), string(domain.LeaseEndNone),
 		now, now, expiresAt,
 	))
 	if err != nil {

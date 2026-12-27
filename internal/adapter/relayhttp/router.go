@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -18,24 +19,54 @@ import (
 )
 
 const (
-	wsPingInterval = 20 * time.Second
+	defaultWSPingInterval = 20 * time.Second
+	defaultWSDeadAfter    = 60 * time.Second
+	halfCloseControlMsg   = "half-close"
 )
+
+type writeCloser interface {
+	CloseWrite() error
+}
+
+// RouterOption は中継役 HTTP ルーターの任意設定である。
+type RouterOption func(*Handler)
+
+// WithWSKeepalive は WebSocket 中継の ping 送信間隔と無応答切断閾値を設定する。
+func WithWSKeepalive(pingInterval, deadAfter time.Duration) RouterOption {
+	return func(h *Handler) {
+		if pingInterval > 0 {
+			h.wsPingInterval = pingInterval
+		}
+		if deadAfter > 0 {
+			h.wsDeadAfter = deadAfter
+		}
+	}
+}
 
 // Handler は中継役（egress-gateway）の HTTP / WebSocket ハンドラである。
 type Handler struct {
-	svc      *usecase.Relay
-	network  string
-	upgrader websocket.Upgrader
+	svc            *usecase.Relay
+	network        string
+	upgrader       websocket.Upgrader
+	wsPingInterval time.Duration
+	wsDeadAfter    time.Duration
 }
 
 // NewRouter は中継役のルーティングを組み立てる。
-func NewRouter(svc *usecase.Relay, network string) http.Handler {
+func NewRouter(svc *usecase.Relay, network string, opts ...RouterOption) http.Handler {
 	h := &Handler{
 		svc:     svc,
 		network: network,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(*http.Request) bool { return true },
 		},
+		wsPingInterval: defaultWSPingInterval,
+		wsDeadAfter:    defaultWSDeadAfter,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", h.handleHealth)
@@ -177,10 +208,30 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 	wsConn.SetReadLimit(1 << 20)
 
 	var wsWriteMu sync.Mutex
-	// 無通信時の接続維持のため ping を送る。
-	// データ書き込み中（背圧）はスキップし、書き込み期限を付けずに正常な背圧での切断を防ぐ。
+	var lastAlive atomic.Int64
+	markAlive := func() {
+		lastAlive.Store(time.Now().UnixNano())
+	}
+	markAlive()
+
+	wsConn.SetPongHandler(func(string) error {
+		markAlive()
+		return nil
+	})
+	wsConn.SetPingHandler(func(appData string) error {
+		markAlive()
+		if !wsWriteMu.TryLock() {
+			return nil
+		}
+		defer wsWriteMu.Unlock()
+		_ = wsConn.SetWriteDeadline(time.Time{})
+		return wsConn.WriteControl(websocket.PongMessage, []byte(appData), time.Time{})
+	})
+
+	// 無通信時の接続維持のため ping を送り、同時に無応答相手を検知する。
+	// データ書き込み中（背圧）はスキップし、生存判定も行わないことで正常な背圧での誤切断を防ぐ。
 	go func() {
-		ticker := time.NewTicker(wsPingInterval)
+		ticker := time.NewTicker(h.wsPingInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -189,6 +240,11 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 			case <-ticker.C:
 				if !wsWriteMu.TryLock() {
 					continue
+				}
+				if time.Since(time.Unix(0, lastAlive.Load())) >= h.wsDeadAfter {
+					wsWriteMu.Unlock()
+					cancel()
+					return
 				}
 				_ = wsConn.SetWriteDeadline(time.Time{})
 				err := wsConn.WriteMessage(websocket.PingMessage, nil)
@@ -201,16 +257,38 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	done := make(chan struct{}, 2)
+	var copyWG sync.WaitGroup
+	var clientHalfClosed atomic.Bool
+	var tcpEOF atomic.Bool
+	copyWG.Add(2)
 
 	// サーバー(WS) -> デバイス(TCP)
 	go func() {
-		defer func() { done <- struct{}{} }()
+		defer copyWG.Done()
 		for {
 			msgType, data, readErr := wsConn.ReadMessage()
 			if readErr != nil {
 				cancel()
 				return
+			}
+			markAlive()
+			if clientHalfClosed.Load() {
+				continue
+			}
+			if msgType == websocket.TextMessage && string(data) == halfCloseControlMsg {
+				clientHalfClosed.Store(true)
+				if wc, ok := tcpConn.(writeCloser); ok {
+					if err := wc.CloseWrite(); err != nil {
+						cancel()
+						return
+					}
+				}
+				if tcpEOF.Load() {
+					cancel()
+					return
+				}
+				// 片方向終端後も Pong と切断を検知できるよう ReadMessage を継続する
+				continue
 			}
 			if msgType != websocket.BinaryMessage || len(data) == 0 {
 				continue
@@ -224,7 +302,7 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 
 	// デバイス(TCP) -> サーバー(WS)
 	go func() {
-		defer func() { done <- struct{}{} }()
+		defer copyWG.Done()
 		buf := make([]byte, 32*1024)
 		for {
 			n, readErr := tcpConn.Read(buf)
@@ -237,13 +315,25 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 					cancel()
 					return
 				}
+				markAlive()
 			}
 			if readErr != nil {
+				if errors.Is(readErr, io.EOF) {
+					tcpEOF.Store(true)
+					wsWriteMu.Lock()
+					_ = wsConn.SetWriteDeadline(time.Time{})
+					werr := wsConn.WriteMessage(websocket.TextMessage, []byte(halfCloseControlMsg))
+					wsWriteMu.Unlock()
+					if werr != nil || clientHalfClosed.Load() {
+						cancel()
+					}
+					return
+				}
 				cancel()
 				return
 			}
 		}
 	}()
 
-	<-done
+	copyWG.Wait()
 }

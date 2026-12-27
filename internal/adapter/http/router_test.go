@@ -3,6 +3,8 @@ package httpadapter_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"io"
 	"net"
 	"net/http"
@@ -349,5 +351,286 @@ func TestHandleForwardBackpressureDoesNotDropData(t *testing.T) {
 	}
 	if !bytes.Equal(got.Bytes(), payload) {
 		t.Fatalf("payload mismatch: got %d bytes want %d bytes", got.Len(), len(payload))
+	}
+}
+
+type silentCloseRelay struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (r *silentCloseRelay) CheckHealth(context.Context, string, string, string) (usecase.HealthCheckResult, error) {
+	return usecase.HealthCheckResult{Healthy: true, Message: "正常"}, nil
+}
+func (r *silentCloseRelay) Discover(context.Context, string) ([]domain.DiscoveredDevice, error) {
+	return nil, nil
+}
+func (r *silentCloseRelay) DialForward(context.Context, string, string, string, int) (io.ReadWriteCloser, error) {
+	c1, c2 := net.Pipe()
+	go func() {
+		defer c2.Close()
+		_, _ = io.Copy(io.Discard, c2)
+	}()
+	return &notifyCloseConn{Conn: c1, onClose: func() {
+		r.once.Do(func() { close(r.closed) })
+	}}, nil
+}
+
+type notifyCloseConn struct {
+	net.Conn
+	onClose func()
+}
+
+func (c *notifyCloseConn) Close() error {
+	c.onClose()
+	return c.Conn.Close()
+}
+
+func TestHandleForwardDisconnectsSilentClient(t *testing.T) {
+	relay := &silentCloseRelay{closed: make(chan struct{})}
+	caller := domain.CallerIdentity{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}}
+	callers, err := domain.NewCallerAllowlist([]domain.CallerIdentity{caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := memory.NewStore()
+	svc := usecase.NewServer(store, store.LeaseRepo(), store.ReservationRepo(), relay, hub.New(), fixedVerifier{sub: caller.SPIFFEID}, usecase.ServerOptions{
+		Policy:  newTestPolicy(),
+		Callers: callers,
+		IdleTTL: 60 * time.Minute,
+	})
+	ctx := context.Background()
+	if _, err := svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name: "pi-silent", Hostname: "pi-silent.local", DeviceType: "raspberry-pi-5", Tags: []string{"vertfx-pi"}, Network: "lan",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acq, err := svc.AcquireLease(ctx, usecase.AcquireInput{App: "vertfx", Branch: "silent", Tags: []string{"vertfx-pi"}, Caller: caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(httpadapter.NewRouter(svc, "", httpadapter.WithWSKeepalive(40*time.Millisecond, 140*time.Millisecond)))
+	defer srv.Close()
+
+	// Ingress 相当の TCP 中継を挟む（クライアント側を止めても TCP FIN は飛ばない）
+	upstreamAddr := strings.TrimPrefix(srv.URL, "http://")
+	proxyLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyLn.Close()
+	go func() {
+		clientTCP, aerr := proxyLn.Accept()
+		if aerr != nil {
+			return
+		}
+		defer clientTCP.Close()
+		upTCP, derr := net.Dial("tcp4", upstreamAddr)
+		if derr != nil {
+			return
+		}
+		defer upTCP.Close()
+		done := make(chan struct{}, 2)
+		go func() { _, _ = io.Copy(upTCP, clientTCP); done <- struct{}{} }()
+		go func() { _, _ = io.Copy(clientTCP, upTCP); done <- struct{}{} }()
+		<-done
+	}()
+
+	// 手動で WebSocket Upgrade を送り、その後 pong もデータも返さずに沈黙する
+	rawConn, err := net.Dial("tcp4", proxyLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawConn.Close()
+	var wsKeyBytes [16]byte
+	if _, err := rand.Read(wsKeyBytes[:]); err != nil {
+		t.Fatal(err)
+	}
+	wsKey := base64.StdEncoding.EncodeToString(wsKeyBytes[:])
+	upgradeReq := "GET /api/v1/leases/" + acq.Lease.ID + "/forward?port=22 HTTP/1.1\r\n" +
+		"Host: " + proxyLn.Addr().String() + "\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: " + wsKey + "\r\n" +
+		"Sec-WebSocket-Version: 13\r\n" +
+		"Authorization: Bearer valid.jwt.token\r\n" +
+		"X-Lease-Secret: " + acq.LeaseSecret + "\r\n\r\n"
+	if _, err := rawConn.Write([]byte(upgradeReq)); err != nil {
+		t.Fatal(err)
+	}
+	respBuf := make([]byte, 1024)
+	n, err := rawConn.Read(respBuf)
+	if err != nil || !strings.Contains(string(respBuf[:n]), "101 Switching Protocols") {
+		t.Fatalf("expected 101 upgrade, got %q err=%v", string(respBuf[:n]), err)
+	}
+
+	// 無応答のまま放置すると、サーバー側が無応答を検知してデバイス側接続を閉じる
+	select {
+	case <-relay.closed:
+		// OK
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected server to close device connection when client goes silent")
+	}
+}
+
+type flakyTouchLeaseRepo struct {
+	usecase.LeaseRepository
+	mu          sync.Mutex
+	errToReturn error
+}
+
+func (f *flakyTouchLeaseRepo) setErr(err error) {
+	f.mu.Lock()
+	f.errToReturn = err
+	f.mu.Unlock()
+}
+
+func (f *flakyTouchLeaseRepo) TouchActivity(ctx context.Context, id string, now time.Time, idleTTL time.Duration) error {
+	f.mu.Lock()
+	err := f.errToReturn
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return f.LeaseRepository.TouchActivity(ctx, id, now, idleTTL)
+}
+
+func TestTouchActivityTransientErrorKeepsConnectionsAliveAndExpiryDisconnects(t *testing.T) {
+	caller := domain.CallerIdentity{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}}
+	callers, err := domain.NewCallerAllowlist([]domain.CallerIdentity{caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := memory.NewStore()
+	flaky := &flakyTouchLeaseRepo{LeaseRepository: store.LeaseRepo()}
+	svc := usecase.NewServer(store, flaky, store.ReservationRepo(), &blockingRelay{}, hub.New(), fixedVerifier{sub: caller.SPIFFEID}, usecase.ServerOptions{
+		Policy:       newTestPolicy(),
+		Callers:      callers,
+		IdleTTL:      60 * time.Minute,
+		ActivityStep: time.Millisecond,
+	})
+	ctx := context.Background()
+	if _, err := svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name: "pi-touch", Hostname: "pi-touch.local", DeviceType: "raspberry-pi-5", Tags: []string{"vertfx-pi"}, Network: "lan",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acq, err := svc.AcquireLease(ctx, usecase.AcquireInput{App: "vertfx", Branch: "touch", Tags: []string{"vertfx-pi"}, Caller: caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx1, cancel1 := context.WithCancel(ctx)
+	unreg1 := svc.RegisterForwardCancel(acq.Lease.ID, cancel1)
+	defer unreg1()
+	ctx2, cancel2 := context.WithCancel(ctx)
+	unreg2 := svc.RegisterForwardCancel(acq.Lease.ID, cancel2)
+	defer unreg2()
+
+	r1, touch1, err := svc.OpenForward(ctx1, caller, acq.Lease.ID, acq.LeaseSecret, 22)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r1.Close()
+
+	// 1. 一時的な DB エラーではどちらの接続も切らない
+	flaky.setErr(io.ErrUnexpectedEOF)
+	touch1()
+	if ctx1.Err() != nil || ctx2.Err() != nil {
+		t.Fatal("expected connections to stay alive on transient TouchActivity error")
+	}
+
+	// 2. ErrLeaseExpired では確実に全接続を切る
+	flaky.setErr(domain.ErrLeaseExpired)
+	time.Sleep(2 * time.Millisecond)
+	touch1()
+	if ctx1.Err() == nil || ctx2.Err() == nil {
+		t.Fatal("expected all connections to be disconnected on ErrLeaseExpired")
+	}
+}
+
+func TestCreateReservationRejectsPastWindowAndAllowsTruncatedNow(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 30, 0, time.UTC)
+	caller := domain.CallerIdentity{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}}
+	callers, err := domain.NewCallerAllowlist([]domain.CallerIdentity{caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := memory.NewStore()
+	svc := usecase.NewServer(store, store.LeaseRepo(), store.ReservationRepo(), &blockingRelay{}, hub.New(), fixedVerifier{sub: caller.SPIFFEID}, usecase.ServerOptions{
+		Policy:  newTestPolicy(),
+		Callers: callers,
+		IdleTTL: 60 * time.Minute,
+		Now:     func() time.Time { return now },
+	})
+	ctx := context.Background()
+	dev, err := svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name: "pi-res", Hostname: "pi-res.local", DeviceType: "raspberry-pi-5", Tags: []string{"vertfx-pi"}, Network: "lan",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acq, err := svc.AcquireLease(ctx, usecase.AcquireInput{App: "vertfx", Branch: "active", Tags: []string{"vertfx-pi"}, Caller: caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 24〜23 時間前の予約は拒否され、貸出は有効なまま・要確認にならないこと
+	pastStart := now.Add(-24 * time.Hour)
+	pastEnd := now.Add(-23 * time.Hour)
+	if _, err := svc.CreateReservation(ctx, usecase.ReservationInput{
+		DeviceID: dev.ID, ReservedBy: "user", Mode: domain.ReservationWindow, StartsAt: pastStart, EndsAt: &pastEnd,
+	}); err == nil {
+		t.Fatal("expected past reservation window to be rejected")
+	}
+	gotLease, err := store.LeaseRepo().GetByID(ctx, acq.Lease.ID)
+	if err != nil || gotLease.Status != domain.LeaseActive {
+		t.Fatalf("expected active lease untouched, got status=%s err=%v", gotLease.Status, err)
+	}
+	gotDev, err := store.GetByID(ctx, dev.ID)
+	if err != nil || gotDev.NeedsAttention {
+		t.Fatalf("expected device not needs_attention, got %v err=%v", gotDev.NeedsAttention, err)
+	}
+
+	// 開始時刻が秒切り捨て（30 秒過去）でも終了が未来なら許可される
+	truncStart := now.Truncate(time.Minute)
+	futureEnd := now.Add(30 * time.Minute)
+	if _, err := svc.CreateReservation(ctx, usecase.ReservationInput{
+		DeviceID: dev.ID, ReservedBy: "user", Mode: domain.ReservationWindow, StartsAt: truncStart, EndsAt: &futureEnd,
+	}); err != nil {
+		t.Fatalf("expected reservation starting at truncated current minute to succeed, got %v", err)
+	}
+}
+
+type failingHealthRelay struct {
+	blockingRelay
+	err error
+}
+
+func (r *failingHealthRelay) CheckHealth(context.Context, string, string, string) (usecase.HealthCheckResult, error) {
+	return usecase.HealthCheckResult{}, r.err
+}
+
+func TestCheckDeviceHealthSeparatesRelayUnavailable(t *testing.T) {
+	caller := domain.CallerIdentity{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}}
+	callers, err := domain.NewCallerAllowlist([]domain.CallerIdentity{caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := memory.NewStore()
+	svc := usecase.NewServer(store, store.LeaseRepo(), store.ReservationRepo(), &failingHealthRelay{err: io.ErrClosedPipe}, hub.New(), fixedVerifier{sub: caller.SPIFFEID}, usecase.ServerOptions{
+		Policy:  newTestPolicy(),
+		Callers: callers,
+		IdleTTL: 60 * time.Minute,
+	})
+	dev, err := svc.CreateDevice(context.Background(), usecase.DeviceInput{
+		Name: "pi-relay-err", Hostname: "pi-relay-err.local", DeviceType: "raspberry-pi-5", Tags: []string{"vertfx-pi"}, Network: "lan",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dev.HealthStatus != domain.HealthDown || dev.HealthErrorKind != domain.HealthErrRelayUnavailable {
+		t.Fatalf("expected down/relay_unavailable, got status=%s kind=%s", dev.HealthStatus, dev.HealthErrorKind)
 	}
 }

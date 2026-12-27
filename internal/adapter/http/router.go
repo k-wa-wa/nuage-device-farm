@@ -2,6 +2,9 @@ package httpadapter
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
 	"mime"
 	"net/http"
 	"net/url"
@@ -10,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -19,24 +23,54 @@ import (
 )
 
 const (
-	wsPingInterval = 20 * time.Second
+	defaultWSPingInterval = 20 * time.Second
+	defaultWSDeadAfter    = 60 * time.Second
+	halfCloseControlMsg   = "half-close"
 )
+
+type writeCloser interface {
+	CloseWrite() error
+}
+
+// RouterOption は予約サーバー HTTP ルーターの任意設定である。
+type RouterOption func(*ServerHandler)
+
+// WithWSKeepalive は WebSocket 中継の ping 送信間隔と無応答切断閾値を設定する。
+func WithWSKeepalive(pingInterval, deadAfter time.Duration) RouterOption {
+	return func(h *ServerHandler) {
+		if pingInterval > 0 {
+			h.wsPingInterval = pingInterval
+		}
+		if deadAfter > 0 {
+			h.wsDeadAfter = deadAfter
+		}
+	}
+}
 
 // ServerHandler は予約サーバーの HTTP / WebSocket ハンドラである。
 type ServerHandler struct {
-	svc       *usecase.Server
-	staticDir string
-	upgrader  websocket.Upgrader
+	svc            *usecase.Server
+	staticDir      string
+	upgrader       websocket.Upgrader
+	wsPingInterval time.Duration
+	wsDeadAfter    time.Duration
 }
 
 // NewRouter は予約サーバーのルーティングを組み立てる。
-func NewRouter(svc *usecase.Server, staticDir string) http.Handler {
+func NewRouter(svc *usecase.Server, staticDir string, opts ...RouterOption) http.Handler {
 	h := &ServerHandler{
 		svc:       svc,
 		staticDir: strings.TrimSpace(staticDir),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(*http.Request) bool { return true },
 		},
+		wsPingInterval: defaultWSPingInterval,
+		wsDeadAfter:    defaultWSDeadAfter,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
 	}
 
 	mux := http.NewServeMux()
@@ -416,9 +450,10 @@ func (h *ServerHandler) authCaller(w http.ResponseWriter, r *http.Request) (doma
 }
 
 type acquireRequest struct {
-	App    string   `json:"app"`
-	Branch string   `json:"branch"`
-	Tags   []string `json:"tags"`
+	App       string   `json:"app"`
+	Branch    string   `json:"branch"`
+	Tags      []string `json:"tags"`
+	RequestID string   `json:"request_id"`
 }
 
 func (h *ServerHandler) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
@@ -431,11 +466,16 @@ func (h *ServerHandler) handleAcquireLease(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "リクエスト JSON が不正である: " + err.Error(), Code: "invalid_json"})
 		return
 	}
+	reqID := strings.TrimSpace(req.RequestID)
+	if reqID == "" {
+		reqID = strings.TrimSpace(r.Header.Get("X-Request-Id"))
+	}
 	out, err := h.svc.AcquireLease(r.Context(), usecase.AcquireInput{
-		App:    req.App,
-		Branch: req.Branch,
-		Tags:   req.Tags,
-		Caller: caller,
+		App:       req.App,
+		Branch:    req.Branch,
+		Tags:      req.Tags,
+		RequestID: reqID,
+		Caller:    caller,
 	})
 	if err != nil {
 		writeDomainError(w, err)
@@ -505,7 +545,16 @@ func (h *ServerHandler) handleClaimQueue(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	secret := strings.TrimSpace(r.Header.Get("X-Queue-Secret"))
-	out, err := h.svc.ClaimQueueEntry(r.Context(), caller, r.PathValue("id"), secret)
+	claimReqID := strings.TrimSpace(r.Header.Get("X-Request-Id"))
+	if claimReqID == "" && r.Body != nil {
+		var body struct {
+			RequestID string `json:"request_id"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err == nil {
+			claimReqID = strings.TrimSpace(body.RequestID)
+		}
+	}
+	out, err := h.svc.ClaimQueueEntry(r.Context(), caller, r.PathValue("id"), secret, claimReqID)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -574,16 +623,36 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 	wsConn.SetReadLimit(1 << 20)
 
 	var wsWriteMu sync.Mutex
+	var lastAlive atomic.Int64
+	markAlive := func() {
+		lastAlive.Store(time.Now().UnixNano())
+	}
+	markAlive()
+
+	wsConn.SetPongHandler(func(string) error {
+		markAlive()
+		return nil
+	})
+	wsConn.SetPingHandler(func(appData string) error {
+		markAlive()
+		if !wsWriteMu.TryLock() {
+			return nil
+		}
+		defer wsWriteMu.Unlock()
+		_ = wsConn.SetWriteDeadline(time.Time{})
+		return wsConn.WriteControl(websocket.PongMessage, []byte(appData), time.Time{})
+	})
+
 	go func() {
 		<-ctx.Done()
 		_ = wsConn.Close()
 		_ = remote.Close()
 	}()
 
-	// 無通信 SSH が途中のプロキシに切られないよう ping を送る。
-	// データ書き込み中（背圧）はスキップし、書き込み期限を付けずに正常な背圧での切断を防ぐ。
+	// 無通信 SSH が途中のプロキシに切られないよう ping を送り、同時に無応答相手を検知する。
+	// データ書き込み中（背圧）はスキップし、生存判定も行わないことで正常な背圧での誤切断を防ぐ。
 	go func() {
-		ticker := time.NewTicker(wsPingInterval)
+		ticker := time.NewTicker(h.wsPingInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -592,6 +661,11 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 			case <-ticker.C:
 				if !wsWriteMu.TryLock() {
 					continue
+				}
+				if time.Since(time.Unix(0, lastAlive.Load())) >= h.wsDeadAfter {
+					wsWriteMu.Unlock()
+					cancel()
+					return
 				}
 				_ = wsConn.SetWriteDeadline(time.Time{})
 				err := wsConn.WriteMessage(websocket.PingMessage, nil)
@@ -604,16 +678,38 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	done := make(chan struct{}, 2)
+	var copyWG sync.WaitGroup
+	var clientHalfClosed atomic.Bool
+	var remoteEOF atomic.Bool
+	copyWG.Add(2)
 
 	// CLI(WS) -> 中継役(remote)
 	go func() {
-		defer func() { done <- struct{}{} }()
+		defer copyWG.Done()
 		for {
 			msgType, data, readErr := wsConn.ReadMessage()
 			if readErr != nil {
 				cancel()
 				return
+			}
+			markAlive()
+			if clientHalfClosed.Load() {
+				continue
+			}
+			if msgType == websocket.TextMessage && string(data) == halfCloseControlMsg {
+				clientHalfClosed.Store(true)
+				if wc, ok := remote.(writeCloser); ok {
+					if err := wc.CloseWrite(); err != nil {
+						cancel()
+						return
+					}
+				}
+				if remoteEOF.Load() {
+					cancel()
+					return
+				}
+				// 片方向終端後も Pong と切断を検知できるよう ReadMessage を継続する
+				continue
 			}
 			if msgType != websocket.BinaryMessage || len(data) == 0 {
 				continue
@@ -628,7 +724,7 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 
 	// 中継役(remote) -> CLI(WS)
 	go func() {
-		defer func() { done <- struct{}{} }()
+		defer copyWG.Done()
 		buf := make([]byte, 32*1024)
 		for {
 			n, readErr := remote.Read(buf)
@@ -642,15 +738,27 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 					cancel()
 					return
 				}
+				markAlive()
 			}
 			if readErr != nil {
+				if errors.Is(readErr, io.EOF) {
+					remoteEOF.Store(true)
+					wsWriteMu.Lock()
+					_ = wsConn.SetWriteDeadline(time.Time{})
+					werr := wsConn.WriteMessage(websocket.TextMessage, []byte(halfCloseControlMsg))
+					wsWriteMu.Unlock()
+					if werr != nil || clientHalfClosed.Load() {
+						cancel()
+					}
+					return
+				}
 				cancel()
 				return
 			}
 		}
 	}()
 
-	<-done
+	copyWG.Wait()
 }
 
 func (h *ServerHandler) handleStatic(w http.ResponseWriter, r *http.Request) {

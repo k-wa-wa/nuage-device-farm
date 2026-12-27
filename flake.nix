@@ -60,6 +60,7 @@
         devShells.default = pkgs.mkShell {
           packages = [
             pkgs.go
+            pkgs.postgresql
             pkgs.bun
             pkgs.nodejs_24
             pkgs.kustomize

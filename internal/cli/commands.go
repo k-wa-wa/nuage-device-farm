@@ -186,6 +186,31 @@ func printJSON(w io.Writer, v any) {
 	_ = enc.Encode(v)
 }
 
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
+
+func isRetryableAcquireErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Status == http.StatusTooManyRequests || apiErr.Status >= 500
+	}
+	return true
+}
+
 func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("acquire", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -208,49 +233,113 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		fmt.Fprintln(stderr, err)
 		return ExitUsage
 	}
-	res, err := c.Acquire(ctx, *app, *branch, tags)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return ExitCodeForError(err)
+
+	reqID := newRequestID("acq")
+	var res AcquireResponse
+	const maxAcquireRetries = 3
+	for attempt := 0; ; attempt++ {
+		res, err = c.AcquireWithRequestID(ctx, *app, *branch, tags, reqID)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			return ExitInterrupted
+		}
+		if !isRetryableAcquireErr(err) || attempt >= maxAcquireRetries {
+			fmt.Fprintln(stderr, err)
+			return ExitCodeForError(err)
+		}
+		fmt.Fprintf(stderr, "貸出要求に一時的なエラーが発生したため再試行する: %v\n", err)
+		waitDur := time.Duration(attempt+1) * 500 * time.Millisecond
+		select {
+		case <-ctx.Done():
+			return ExitInterrupted
+		case <-time.After(waitDur):
+		}
 	}
+
 	if res.Status == "queued" && *wait && res.Queue != nil {
 		qid := res.Queue.ID
 		qsec := res.QueueSecret
+		claimReqID := newRequestID("clm")
+		claimAttempted := false
+		needCancelQueue := true
+		defer func() {
+			if !needCancelQueue {
+				return
+			}
+			cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if cerr := c.CancelQueue(cancelCtx, qid, qsec); cerr != nil {
+				fmt.Fprintf(stderr, "順番待ちの自動取消に失敗した: %v\n", cerr)
+			}
+			cancel()
+		}()
+
 		ticker := time.NewTicker(*pollInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
-				cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				if err := c.CancelQueue(cancelCtx, qid, qsec); err != nil {
-					fmt.Fprintf(stderr, "順番待ちの自動取消に失敗した: %v\n", err)
-				}
-				cancel()
 				return ExitInterrupted
 			case <-ticker.C:
 				q, err := c.GetQueue(ctx, qid, qsec)
 				if err != nil {
+					if ctx.Err() != nil {
+						return ExitInterrupted
+					}
+					if isRetryableAcquireErr(err) {
+						fmt.Fprintf(stderr, "順番待ち確認に失敗したため再試行する: %v\n", err)
+						continue
+					}
+					var apiErr *APIError
+					if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+						needCancelQueue = false
+					}
 					fmt.Fprintln(stderr, err)
 					return ExitCodeForError(err)
 				}
-				if q.Status == "assigned" {
-					claimed, err := c.ClaimQueue(ctx, qid, qsec)
+				if q.Status == "assigned" || (q.Status == "claimed" && claimAttempted) {
+					claimAttempted = true
+					claimed, err := c.ClaimQueueWithRequestID(ctx, qid, qsec, claimReqID)
 					if err != nil {
-						var apiErr *APIError
-						if errors.As(err, &apiErr) && apiErr.Status == 409 {
+						if ctx.Err() != nil {
+							return ExitInterrupted
+						}
+						if isRetryableAcquireErr(err) {
+							fmt.Fprintf(stderr, "順番待ちの受取に失敗したため再試行する: %v\n", err)
 							continue
+						}
+						var apiErr *APIError
+						if errors.As(err, &apiErr) && apiErr.Status == http.StatusConflict {
+							if q.Status == "claimed" {
+								needCancelQueue = false
+								fmt.Fprintln(stderr, "順番待ちは既に受け取られている")
+								return ExitConflict
+							}
+							continue
+						}
+						if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+							needCancelQueue = false
 						}
 						fmt.Fprintln(stderr, err)
 						return ExitCodeForError(err)
 					}
+					needCancelQueue = false
 					res = claimed
 					goto done
 				}
+				if q.Status == "claimed" {
+					needCancelQueue = false
+					fmt.Fprintln(stderr, "順番待ちは既に別の呼び出し元に受け取られている")
+					return ExitConflict
+				}
 				if q.Status == "cancelled" {
+					needCancelQueue = false
 					fmt.Fprintln(stderr, "順番待ちが取り消された")
 					return ExitConflict
 				}
 				if q.Status == "expired" {
+					needCancelQueue = false
 					fmt.Fprintln(stderr, "順番待ちの期限が切れた")
 					return ExitConflict
 				}
@@ -538,13 +627,15 @@ func cmdForward(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		}
 	}()
 
+	safeStderr := &syncWriter{w: stderr}
+
 	var exitMu sync.Mutex
 	exitCode := ExitOK
 	failWith := func(code int, msg string) {
 		exitMu.Lock()
 		if exitCode == ExitOK {
 			exitCode = code
-			fmt.Fprintln(stderr, msg)
+			fmt.Fprintln(safeStderr, msg)
 		}
 		exitMu.Unlock()
 		cancel()
@@ -553,8 +644,11 @@ func cmdForward(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	// 貸出が返却・失効・予約開始で終わったら転送も終了コードを返して終わらせる。
 	// 監視中の 401/403（JWT の定期失効や SPIRE 一時不調）や一時的な通信失敗では切らず、警告して再試行する。
 	// 終了と判断するのは 404・410 か、status が active でないときに限る。
+	var pollWG sync.WaitGroup
 	if *pollInterval > 0 {
+		pollWG.Add(1)
 		go func() {
+			defer pollWG.Done()
 			ticker := time.NewTicker(*pollInterval)
 			defer ticker.Stop()
 			for {
@@ -572,7 +666,7 @@ func cmdForward(ctx context.Context, args []string, stdout, stderr io.Writer) in
 							failWith(ExitConflict, fmt.Sprintf("貸出が終了または無効になった: %v", err))
 							return
 						}
-						fmt.Fprintf(stderr, "貸出状態の監視に失敗した（接続は維持して再試行する）: %v\n", err)
+						fmt.Fprintf(safeStderr, "貸出状態の監視に失敗した（接続は維持して再試行する）: %v\n", err)
 						continue
 					}
 					if d.Lease.Status != "active" || !time.Now().Before(d.Lease.ExpiresAt) {
@@ -585,6 +679,7 @@ func cmdForward(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	}
 
 	var wg sync.WaitGroup
+	var connWG sync.WaitGroup
 	for i, ln := range listeners {
 		m := mappings[i]
 		wg.Add(1)
@@ -595,10 +690,12 @@ func cmdForward(ctx context.Context, args []string, stdout, stderr io.Writer) in
 				if err != nil {
 					return
 				}
+				connWG.Add(1)
 				go func(localConn net.Conn) {
+					defer connWG.Done()
 					wsConn, err := c.DialForwardWS(fctx, leaseID, sec, mapping.RemotePort)
 					if err != nil {
-						fmt.Fprintf(stderr, "中継接続失敗 (port %d): %v\n", mapping.RemotePort, err)
+						fmt.Fprintf(safeStderr, "中継接続失敗 (port %d): %v\n", mapping.RemotePort, err)
 						_ = localConn.Close()
 						var apiErr *APIError
 						if errors.As(err, &apiErr) && (apiErr.Status == http.StatusNotFound || apiErr.Status == http.StatusGone) {
@@ -607,13 +704,16 @@ func cmdForward(ctx context.Context, args []string, stdout, stderr io.Writer) in
 						return
 					}
 					if err := BridgeTCPAndWS(fctx, localConn, wsConn); err != nil {
-						fmt.Fprintf(stderr, "中継終了 (port %d): %v\n", mapping.RemotePort, err)
+						fmt.Fprintf(safeStderr, "中継終了 (port %d): %v\n", mapping.RemotePort, err)
 					}
 				}(conn)
 			}
 		}(ln, m)
 	}
 	wg.Wait()
+	cancel()
+	pollWG.Wait()
+	connWG.Wait()
 	if ctx.Err() != nil {
 		return ExitInterrupted
 	}

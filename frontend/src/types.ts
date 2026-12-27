@@ -6,7 +6,12 @@ export interface PolicyInfo {
 }
 
 export type HealthStatus = 'unknown' | 'healthy' | 'down'
-export type HealthErrorKind = '' | 'dns_not_found' | 'unreachable' | 'policy_denied'
+export type HealthErrorKind =
+  | ''
+  | 'dns_not_found'
+  | 'unreachable'
+  | 'relay_unavailable'
+  | 'policy_denied'
 export type DeviceState =
   | 'available'
   | 'leased'
