@@ -633,3 +633,81 @@ func TestAcquireWaitFailsFastOnJWTConfigErrors(t *testing.T) {
 		t.Fatalf("expected ExitUsage (2) for nonexistent jwt-file, got %d stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestCLIClaimSendsDeterministicRequestID(t *testing.T) {
+	url, jwtFile, svc, closeFn := setupCLIServer(t)
+	defer closeFn()
+	ctx := context.Background()
+	caller := domain.CallerIdentity{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}}
+
+	holder, err := svc.AcquireLease(ctx, usecase.AcquireInput{App: "vertfx", Branch: "holder", Tags: []string{"vertfx-pi"}, Caller: caller})
+	if err != nil || holder.Queued {
+		t.Fatalf("holder acquire failed: %v", err)
+	}
+	queued, err := svc.AcquireLease(ctx, usecase.AcquireInput{App: "vertfx", Branch: "waiter", Tags: []string{"vertfx-pi"}, Caller: caller})
+	if err != nil || !queued.Queued {
+		t.Fatalf("waiter should be queued: %v", err)
+	}
+	if _, err := svc.ReleaseLease(ctx, caller, holder.Lease.ID, holder.LeaseSecret); err != nil {
+		t.Fatal(err)
+	}
+
+	var claimReqIDs []string
+	var claimCalls atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var bodyBytes []byte
+		if r.Body != nil {
+			bodyBytes, _ = io.ReadAll(r.Body)
+		}
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/claim") {
+			var b struct {
+				RequestID string `json:"request_id"`
+			}
+			_ = json.Unmarshal(bodyBytes, &b)
+			claimReqIDs = append(claimReqIDs, b.RequestID)
+		}
+		targetReq, _ := http.NewRequestWithContext(r.Context(), r.Method, url+r.URL.RequestURI(), bytes.NewReader(bodyBytes))
+		targetReq.Header = r.Header.Clone()
+		resp, err := http.DefaultClient.Do(targetReq)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/claim") && claimCalls.Add(1) == 1 {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		for k, vs := range resp.Header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxy.Close()
+
+	// 1 回目は応答喪失 (502)
+	code1 := cli.Run(ctx, []string{
+		"claim", queued.QueueEntry.ID, "--secret", queued.QueueSecret,
+		"--server", proxy.URL, "--jwt-file", jwtFile, "--json",
+	}, &bytes.Buffer{}, &bytes.Buffer{})
+	if code1 == cli.ExitOK {
+		t.Fatal("expected first claim with lost response to fail")
+	}
+
+	// 2 回目は同じ request_id が送られて冪等に成功する
+	var out2, err2 bytes.Buffer
+	code2 := cli.Run(ctx, []string{
+		"claim", queued.QueueEntry.ID, "--secret", queued.QueueSecret,
+		"--server", proxy.URL, "--jwt-file", jwtFile, "--json",
+	}, &out2, &err2)
+	if code2 != cli.ExitOK {
+		t.Fatalf("expected second claim to succeed idempotently, got code=%d stderr=%s", code2, err2.String())
+	}
+	if len(claimReqIDs) != 2 || claimReqIDs[0] == "" || claimReqIDs[0] != claimReqIDs[1] {
+		t.Fatalf("expected identical non-empty claim request_id, got %v", claimReqIDs)
+	}
+}

@@ -19,9 +19,10 @@ import (
 )
 
 const (
-	defaultWSPingInterval = 20 * time.Second
-	defaultWSDeadAfter    = 60 * time.Second
-	halfCloseControlMsg   = "half-close"
+	defaultWSPingInterval  = 20 * time.Second
+	defaultWSDeadAfter     = 60 * time.Second
+	halfCloseControlMsg    = "half-close"
+	halfCloseAckControlMsg = "half-close-ack"
 )
 
 type writeCloser interface {
@@ -263,6 +264,8 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 	var copyWG sync.WaitGroup
 	var clientHalfClosed atomic.Bool
 	var tcpEOF atomic.Bool
+	var sentHalfClose atomic.Bool
+	var gotClientAck atomic.Bool
 	copyWG.Add(2)
 
 	// サーバー(WS) -> デバイス(TCP)
@@ -275,22 +278,38 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			markAlive()
+			if msgType == websocket.TextMessage && string(data) == halfCloseAckControlMsg {
+				gotClientAck.Store(true)
+				if clientHalfClosed.Load() && tcpEOF.Load() {
+					cancel()
+					return
+				}
+				continue
+			}
 			if clientHalfClosed.Load() {
 				continue
 			}
 			if msgType == websocket.TextMessage && string(data) == halfCloseControlMsg {
-				clientHalfClosed.Store(true)
 				if wc, ok := tcpConn.(writeCloser); ok {
-					if err := wc.CloseWrite(); err != nil {
+					inTCPWrite.Store(true)
+					err := wc.CloseWrite()
+					markAlive()
+					inTCPWrite.Store(false)
+					if err != nil {
 						cancel()
 						return
 					}
 				}
-				if tcpEOF.Load() {
+				clientHalfClosed.Store(true)
+				wsWriteMu.Lock()
+				_ = wsConn.SetWriteDeadline(time.Time{})
+				werr := wsConn.WriteMessage(websocket.TextMessage, []byte(halfCloseAckControlMsg))
+				wsWriteMu.Unlock()
+				if werr != nil || (sentHalfClose.Load() && gotClientAck.Load()) {
 					cancel()
 					return
 				}
-				// 片方向終端後も Pong と切断を検知できるよう ReadMessage を継続する
+				// 片方向終端後も Pong と切断および half-close-ack を検知できるよう ReadMessage を継続する
 				continue
 			}
 			if msgType != websocket.BinaryMessage || len(data) == 0 {
@@ -309,6 +328,7 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 
 	// デバイス(TCP) -> サーバー(WS)
 	// WS への書き込み成功は相手の生存証拠にならないため、ここでは markAlive を呼ばない。
+	// half-close 送信後は相手の half-close-ack を受信するまでソケットを閉じず、未配信データの消失を防ぐ。
 	go func() {
 		defer copyWG.Done()
 		buf := make([]byte, 32*1024)
@@ -327,11 +347,12 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 			if readErr != nil {
 				if errors.Is(readErr, io.EOF) {
 					tcpEOF.Store(true)
+					sentHalfClose.Store(true)
 					wsWriteMu.Lock()
 					_ = wsConn.SetWriteDeadline(time.Time{})
 					werr := wsConn.WriteMessage(websocket.TextMessage, []byte(halfCloseControlMsg))
 					wsWriteMu.Unlock()
-					if werr != nil || clientHalfClosed.Load() {
+					if werr != nil {
 						cancel()
 					}
 					return

@@ -615,6 +615,218 @@ func TestEndToEnd_HalfClosePreservesEcho(t *testing.T) {
 	}
 }
 
+func TestEndToEnd_HalfCloseDelayedReadAcrossPings(t *testing.T) {
+	// クライアントが先に送信を終えた後、ping 間隔を複数回またいで読み取りを止めても
+	// CLI -> 予約サーバー -> 中継役 -> 偽デバイスの全経路で 5 MiB が 1 バイトも欠けず届くことを検証する。
+	const totalBytes = 5 * 1024 * 1024
+	payload := make([]byte, totalBytes)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xb := make([]byte, 32)
+	yb := make([]byte, 32)
+	key.PublicKey.X.FillBytes(xb)
+	key.PublicKey.Y.FillBytes(yb)
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{{
+				"kty": "EC", "kid": "k1", "use": "sig", "alg": "ES256", "crv": "P-256",
+				"x": base64.RawURLEncoding.EncodeToString(xb),
+				"y": base64.RawURLEncoding.EncodeToString(yb),
+			}},
+		})
+	}))
+	defer jwksSrv.Close()
+
+	now := time.Now().UTC()
+	nowFn := func() time.Time { return now }
+	sign := func(sub, aud string) string {
+		tok := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.RegisteredClaims{
+			Subject:   sub,
+			Audience:  jwt.ClaimStrings{aud},
+			ExpiresAt: jwt.NewNumericDate(now.Add(5 * time.Minute)),
+		})
+		tok.Header["kid"] = "k1"
+		s, err := tok.SignedString(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	tmpDir := t.TempDir()
+	cliJWT := filepath.Join(tmpDir, "cli.jwt")
+	srvJWT := filepath.Join(tmpDir, "srv.jwt")
+	if err := os.WriteFile(cliJWT, []byte(sign("spiffe://nuage/host/atelier/device-farm", "device-farm")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srvJWT, []byte(sign("spiffe://nuage/ns/nuage-device-farm/sa/device-farm-server", "device-farm-relay")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	devLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devLn.Close()
+	devPort := devLn.Addr().(*net.TCPAddr).Port
+	go func() {
+		for {
+			c, aerr := devLn.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(io.Discard, conn)
+				_, _ = conn.Write(payload)
+			}(c)
+		}
+	}()
+
+	mdnsConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mdnsConn.Close()
+	mdnsPort := mdnsConn.LocalAddr().(*net.UDPAddr).Port
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := mdnsConn.ReadFromUDP(buf)
+			if err != nil || n < 12 {
+				return
+			}
+			txID := binary.BigEndian.Uint16(buf[0:2])
+			qName, next, ok := decodeSimple(buf[:n], 12)
+			if !ok || next+4 > n {
+				continue
+			}
+			if binary.BigEndian.Uint16(buf[next:next+2]) == 1 && qName == "fake-pi-hc.local" {
+				_, _ = mdnsConn.WriteToUDP(buildAResp(txID, qName, net.ParseIP("127.0.0.1")), addr)
+			}
+		}
+	}()
+
+	policy := domain.Policy{
+		AllowedSuffixes: []string{".local"},
+		AllowedCIDRs:    []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+		Networks: map[string]domain.NetworkPolicySpec{
+			"lan": {Name: "lan", MDNSScanCIDR: netip.MustParsePrefix("127.0.0.1/32")},
+		},
+		DeviceTypes: map[string]domain.DeviceTypePolicy{
+			"raspberry-pi-5": {
+				AllowedPorts: []int{devPort},
+				HealthChecks: []domain.HealthCheckSpec{{Type: domain.HealthCheckTCP, Port: devPort}},
+			},
+		},
+	}
+	callers, err := domain.NewCallerAllowlist([]domain.CallerIdentity{
+		{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resolver := mdns.NewResolver(
+		policy,
+		netip.MustParsePrefix("127.0.0.1/32"),
+		mdns.WithPort(mdnsPort),
+		mdns.WithTimeout(200*time.Millisecond),
+		mdns.WithNetworkName("lan"),
+		mdns.WithScanHosts([]netip.Addr{netip.MustParseAddr("127.0.0.1")}),
+	)
+	dialer := tcpdial.NewDialer(policy, 2*time.Second)
+	relayVerifier := spiffe.NewVerifier(jwksSrv.URL, "device-farm-relay", spiffe.WithNowFunc(nowFn))
+	relaySvc := usecase.NewRelay(policy, []string{"spiffe://nuage/ns/nuage-device-farm/sa/device-farm-server"}, relayVerifier, resolver, dialer, dialer)
+	relaySrv := httptest.NewServer(relayhttp.NewRouter(relaySvc, "lan", relayhttp.WithWSKeepalive(40*time.Millisecond, 200*time.Millisecond)))
+	defer relaySrv.Close()
+
+	store := memory.NewStore()
+	srvVerifier := spiffe.NewVerifier(jwksSrv.URL, "device-farm", spiffe.WithNowFunc(nowFn))
+	rc := relayclient.NewClient(policy, srvJWT, relaySrv.URL)
+	svc := usecase.NewServer(store, store.LeaseRepo(), store.ReservationRepo(), rc, hub.New(), srvVerifier, usecase.ServerOptions{
+		Policy:  policy,
+		Callers: callers,
+		IdleTTL: 60 * time.Minute,
+		Now:     nowFn,
+	})
+	apiSrv := httptest.NewServer(httpadapter.NewRouter(svc, "", httpadapter.WithWSKeepalive(40*time.Millisecond, 200*time.Millisecond)))
+	defer apiSrv.Close()
+
+	ctx := context.Background()
+	if _, err := svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name: "pi-hc-delay", Hostname: "fake-pi-hc.local", DeviceType: "raspberry-pi-5", Tags: []string{"vertfx-pi"}, Network: "lan",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client, err := cli.NewClient(apiSrv.URL, cliJWT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acq, err := client.Acquire(ctx, "vertfx", "feat/half-close-delay", []string{"vertfx-pi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = client.Release(ctx, acq.Lease.ID, acq.LeaseSecret)
+	}()
+
+	wsConn, err := client.DialForwardWS(ctx, acq.Lease.ID, acq.LeaseSecret, devPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	bridgeDone := make(chan error, 1)
+	go func() {
+		srvConn, aerr := ln.Accept()
+		if aerr != nil {
+			bridgeDone <- aerr
+			return
+		}
+		bridgeDone <- cli.BridgeTCPAndWSWithPingInterval(ctx, srvConn, wsConn, 35*time.Millisecond)
+	}()
+
+	tcpClient, err := net.DialTCP("tcp4", nil, ln.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpClient.Close()
+
+	// 先に送信を終える
+	if err := tcpClient.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite failed: %v", err)
+	}
+	// ping 間隔を複数回またぐ間、読まずに待機する
+	time.Sleep(260 * time.Millisecond)
+
+	got, err := io.ReadAll(tcpClient)
+	if err != nil {
+		t.Fatalf("read failed after delayed half-close: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("delayed half-close mismatch: got %d bytes want %d bytes", len(got), len(payload))
+	}
+	select {
+	case berr := <-bridgeDone:
+		if berr != nil {
+			t.Fatalf("bridge returned unexpected error: %v", berr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("bridge did not finish after delayed half-close completed")
+	}
+}
+
 func buildAResp(txID uint16, name string, ip net.IP) []byte {
 	pkt := make([]byte, 12)
 	binary.BigEndian.PutUint16(pkt[0:2], txID)

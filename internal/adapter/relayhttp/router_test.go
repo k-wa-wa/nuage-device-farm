@@ -220,3 +220,108 @@ func itoa(n int) string {
 	}
 	return string(b[i:])
 }
+
+type unavailableVerifier struct{}
+
+func (unavailableVerifier) Verify(context.Context, string) (string, error) {
+	return "", domain.ErrAuthUnavailable
+}
+
+func TestRelayHTTPAuthUnavailableReturns503(t *testing.T) {
+	policy := domain.Policy{
+		AllowedSuffixes: []string{".local"},
+		AllowedCIDRs:    []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+		Networks: map[string]domain.NetworkPolicySpec{
+			"lan": {Name: "lan", MDNSScanCIDR: netip.MustParsePrefix("127.0.0.1/32")},
+		},
+		DeviceTypes: map[string]domain.DeviceTypePolicy{
+			"raspberry-pi-5": {
+				AllowedPorts: []int{22},
+				HealthChecks: []domain.HealthCheckSpec{{Type: domain.HealthCheckTCP, Port: 22}},
+			},
+		},
+	}
+	const allowedSub = "spiffe://nuage/ns/nuage-device-farm/sa/device-farm-server"
+	svc := usecase.NewRelay(policy, []string{allowedSub}, unavailableVerifier{}, staticResolver{addr: netip.MustParseAddr("127.0.0.1")}, tcpdial.NewDialer(policy, time.Second), nil)
+	srv := httptest.NewServer(relayhttp.NewRouter(svc, "lan"))
+	defer srv.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/discover", nil)
+	req.Header.Set("Authorization", "Bearer ok")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when JWKS unavailable, got %d", resp.StatusCode)
+	}
+}
+
+func TestRelayHTTPHalfClosePreservesDelayedReadAcrossPings(t *testing.T) {
+	const totalBytes = 5 * 1024 * 1024
+	payload := make([]byte, totalBytes)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+
+	devLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devLn.Close()
+	devPort := devLn.Addr().(*net.TCPAddr).Port
+	go func() {
+		conn, aerr := devLn.Accept()
+		if aerr != nil {
+			return
+		}
+		defer conn.Close()
+		// クライアントからの送信終了（EOF）を確認してから 5 MiB を返して EOF する
+		_, _ = io.Copy(io.Discard, conn)
+		_, _ = conn.Write(payload)
+	}()
+
+	policy := domain.Policy{
+		AllowedSuffixes: []string{".local"},
+		AllowedCIDRs:    []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+		Networks: map[string]domain.NetworkPolicySpec{
+			"lan": {Name: "lan", MDNSScanCIDR: netip.MustParsePrefix("127.0.0.1/32")},
+		},
+		DeviceTypes: map[string]domain.DeviceTypePolicy{
+			"raspberry-pi-5": {
+				AllowedPorts: []int{devPort},
+				HealthChecks: []domain.HealthCheckSpec{{Type: domain.HealthCheckTCP, Port: devPort}},
+			},
+		},
+	}
+	const allowedSub = "spiffe://nuage/ns/nuage-device-farm/sa/device-farm-server"
+	dialer := tcpdial.NewDialer(policy, 2*time.Second)
+	svc := usecase.NewRelay(policy, []string{allowedSub}, staticSubVerifier{sub: allowedSub}, staticResolver{addr: netip.MustParseAddr("127.0.0.1")}, dialer, nil)
+	srv := httptest.NewServer(relayhttp.NewRouter(svc, "lan", relayhttp.WithWSKeepalive(40*time.Millisecond, 200*time.Millisecond)))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/forward?host=pi-1.local&type=raspberry-pi-5&port=" + itoa(devPort)
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": []string{"Bearer ok"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := relayclient.NewWSStreamWithPingInterval(conn, 35*time.Millisecond)
+	defer stream.Close()
+
+	// 先に送信を終える
+	if err := stream.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite failed: %v", err)
+	}
+	// 定期 ping を複数回またいで読み取りを遅らせる
+	time.Sleep(220 * time.Millisecond)
+
+	got, err := io.ReadAll(stream)
+	if err != nil {
+		t.Fatalf("read after delayed half-close failed: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("delayed half-close payload mismatch: got %d bytes want %d bytes", len(got), len(payload))
+	}
+	stream.WaitHalfCloseAck()
+}

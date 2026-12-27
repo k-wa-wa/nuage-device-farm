@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -210,18 +211,26 @@ func (c *Client) DialForward(ctx context.Context, network, hostname, deviceType 
 // HalfCloseControlMessage は WebSocket 上で TCP の片方向終端（CloseWrite）を伝える制御テキストである。
 const HalfCloseControlMessage = "half-close"
 
+// HalfCloseAckControlMessage は相手の片方向終端を受信し終えたことを伝える制御テキストである。
+const HalfCloseAckControlMessage = "half-close-ack"
+
 const defaultWSStreamPingInterval = 15 * time.Second
 
 // WSStream は WebSocket 接続を io.ReadWriteCloser として扱う。
-// CloseWrite にも対応し、片方向終端を相手側へ伝える。
+// CloseWrite にも対応し、片方向終端とその完了確認（half-close-ack）を相手側へ伝える。
 type WSStream struct {
-	conn      *websocket.Conn
-	mu        sync.Mutex
-	reader    io.Reader
-	eof       bool
-	pongCh    chan string
-	closed    chan struct{}
-	closeOnce sync.Once
+	conn           *websocket.Conn
+	mu             sync.Mutex
+	reader         io.Reader
+	eof            bool
+	halfCloseSent  atomic.Bool
+	peerHalfClosed atomic.Bool
+	ackReceived    atomic.Bool
+	ackCh          chan struct{}
+	ackOnce        sync.Once
+	pongCh         chan string
+	closed         chan struct{}
+	closeOnce      sync.Once
 }
 
 // NewWSStream は WebSocket バイナリストリームを生成する。
@@ -239,6 +248,7 @@ func NewWSStreamWithPingInterval(conn *websocket.Conn, pingInterval time.Duratio
 	}
 	s := &WSStream{
 		conn:   conn,
+		ackCh:  make(chan struct{}),
 		pongCh: make(chan string, 1),
 		closed: make(chan struct{}),
 	}
@@ -296,9 +306,20 @@ func (s *WSStream) Read(p []byte) (int, error) {
 			}
 			if msgType == websocket.TextMessage {
 				ctrl, err := io.ReadAll(io.LimitReader(r, 64))
-				if err == nil && string(ctrl) == HalfCloseControlMessage {
-					s.eof = true
-					return 0, io.EOF
+				if err == nil {
+					switch string(ctrl) {
+					case HalfCloseControlMessage:
+						s.peerHalfClosed.Store(true)
+						s.mu.Lock()
+						_ = s.conn.SetWriteDeadline(time.Time{})
+						_ = s.conn.WriteMessage(websocket.TextMessage, []byte(HalfCloseAckControlMessage))
+						s.mu.Unlock()
+						s.eof = true
+						return 0, io.EOF
+					case HalfCloseAckControlMessage:
+						s.markAckReceived()
+						continue
+					}
 				}
 				continue
 			}
@@ -329,12 +350,51 @@ func (s *WSStream) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (s *WSStream) markAckReceived() {
+	s.ackReceived.Store(true)
+	s.ackOnce.Do(func() {
+		close(s.ackCh)
+	})
+}
+
 // CloseWrite は送信側の終端（TCP FIN 相当）を WebSocket の制御テキストで伝える。
 func (s *WSStream) CloseWrite() error {
+	s.halfCloseSent.Store(true)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_ = s.conn.SetWriteDeadline(time.Time{})
 	return s.conn.WriteMessage(websocket.TextMessage, []byte(HalfCloseControlMessage))
+}
+
+// WaitHalfCloseAck は Read が io.EOF を返した後に呼び出し、送信済み half-close に対する
+// 相手の完了確認（half-close-ack）または接続終了まで読み続ける。
+// Read と同時に呼び出してはならない。
+func (s *WSStream) WaitHalfCloseAck() {
+	if !s.halfCloseSent.Load() || s.ackReceived.Load() {
+		return
+	}
+	for {
+		select {
+		case <-s.closed:
+			return
+		case <-s.ackCh:
+			return
+		default:
+		}
+		msgType, r, err := s.conn.NextReader()
+		if err != nil {
+			return
+		}
+		if msgType == websocket.TextMessage {
+			ctrl, rerr := io.ReadAll(io.LimitReader(r, 64))
+			if rerr == nil && string(ctrl) == HalfCloseAckControlMessage {
+				s.markAckReceived()
+				return
+			}
+			continue
+		}
+		_, _ = io.Copy(io.Discard, r)
+	}
 }
 
 // Close は送信側のロック (s.mu) を待たず即座に下位接続を閉じ、詰まった Write を解除する。

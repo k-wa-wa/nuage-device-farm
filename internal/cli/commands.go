@@ -463,7 +463,7 @@ func cmdClaim(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintln(stderr, err)
 		return ExitUsage
 	}
-	res, err := c.ClaimQueue(ctx, queueID, sec)
+	res, err := c.ClaimQueueWithRequestID(ctx, queueID, sec, "claim-"+queueID)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return ExitCodeForError(err)

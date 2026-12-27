@@ -25,6 +25,9 @@ import (
 // HalfCloseControlMessage は WebSocket 上で TCP の片方向終端（CloseWrite）を伝える制御テキストである。
 const HalfCloseControlMessage = "half-close"
 
+// HalfCloseAckControlMessage は相手の片方向終端を受信し終えたことを伝える制御テキストである。
+const HalfCloseAckControlMessage = "half-close-ack"
+
 func newRequestID(prefix string) string {
 	var b [12]byte
 	_, _ = rand.Read(b[:])
@@ -422,7 +425,8 @@ func BridgeTCPAndWSWithPingInterval(ctx context.Context, tcpConn io.ReadWriteClo
 	})
 
 	var wsWriteMu sync.Mutex
-	var tcpEOF atomic.Bool
+	var sentHalfClose atomic.Bool
+	var gotHalfCloseAck atomic.Bool
 	var wsHalfClosed atomic.Bool
 	var firstErrMu sync.Mutex
 	var firstErr error
@@ -494,15 +498,13 @@ func BridgeTCPAndWSWithPingInterval(ctx context.Context, tcpConn io.ReadWriteClo
 			}
 			if err != nil {
 				if errors.Is(err, io.EOF) {
-					tcpEOF.Store(true)
+					sentHalfClose.Store(true)
 					wsWriteMu.Lock()
 					_ = wsConn.SetWriteDeadline(time.Time{})
 					werr := wsConn.WriteMessage(websocket.TextMessage, []byte(HalfCloseControlMessage))
 					wsWriteMu.Unlock()
 					if werr != nil {
 						setErr(werr)
-						cancel()
-					} else if wsHalfClosed.Load() {
 						cancel()
 					}
 					return
@@ -520,15 +522,24 @@ func BridgeTCPAndWSWithPingInterval(ctx context.Context, tcpConn io.ReadWriteClo
 		for {
 			msgType, data, err := wsConn.ReadMessage()
 			if err != nil {
-				setErr(err)
+				if !(wsHalfClosed.Load() && sentHalfClose.Load()) {
+					setErr(err)
+				}
 				cancel()
 				return
+			}
+			if msgType == websocket.TextMessage && string(data) == HalfCloseAckControlMessage {
+				gotHalfCloseAck.Store(true)
+				if wsHalfClosed.Load() && sentHalfClose.Load() {
+					cancel()
+					return
+				}
+				continue
 			}
 			if wsHalfClosed.Load() {
 				continue
 			}
 			if msgType == websocket.TextMessage && string(data) == HalfCloseControlMessage {
-				wsHalfClosed.Store(true)
 				if wc, ok := tcpConn.(tcpWriteCloser); ok {
 					if werr := wc.CloseWrite(); werr != nil {
 						setErr(werr)
@@ -536,11 +547,21 @@ func BridgeTCPAndWSWithPingInterval(ctx context.Context, tcpConn io.ReadWriteClo
 						return
 					}
 				}
-				if tcpEOF.Load() {
+				wsHalfClosed.Store(true)
+				wsWriteMu.Lock()
+				_ = wsConn.SetWriteDeadline(time.Time{})
+				werr := wsConn.WriteMessage(websocket.TextMessage, []byte(HalfCloseAckControlMessage))
+				wsWriteMu.Unlock()
+				if werr != nil {
+					setErr(werr)
 					cancel()
 					return
 				}
-				// 片方向終端後も ping 応答と切断検知のため ReadMessage を継続する
+				if sentHalfClose.Load() && gotHalfCloseAck.Load() {
+					cancel()
+					return
+				}
+				// 片方向終端後も ping 応答と切断および half-close-ack 検知のため ReadMessage を継続する
 				continue
 			}
 			if msgType != websocket.BinaryMessage || len(data) == 0 {

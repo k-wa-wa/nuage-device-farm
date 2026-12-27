@@ -23,13 +23,18 @@ import (
 )
 
 const (
-	defaultWSPingInterval = 20 * time.Second
-	defaultWSDeadAfter    = 60 * time.Second
-	halfCloseControlMsg   = "half-close"
+	defaultWSPingInterval  = 20 * time.Second
+	defaultWSDeadAfter     = 60 * time.Second
+	halfCloseControlMsg    = "half-close"
+	halfCloseAckControlMsg = "half-close-ack"
 )
 
 type writeCloser interface {
 	CloseWrite() error
+}
+
+type halfCloseAckWaiter interface {
+	WaitHalfCloseAck()
 }
 
 // RouterOption は予約サーバー HTTP ルーターの任意設定である。
@@ -545,14 +550,17 @@ func (h *ServerHandler) handleClaimQueue(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	secret := strings.TrimSpace(r.Header.Get("X-Queue-Secret"))
-	claimReqID := strings.TrimSpace(r.Header.Get("X-Request-Id"))
-	if claimReqID == "" && r.Body != nil {
+	var claimReqID string
+	if r.Body != nil {
 		var body struct {
 			RequestID string `json:"request_id"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err == nil {
 			claimReqID = strings.TrimSpace(body.RequestID)
 		}
+	}
+	if claimReqID == "" {
+		claimReqID = strings.TrimSpace(r.Header.Get("X-Request-Id"))
 	}
 	out, err := h.svc.ClaimQueueEntry(r.Context(), caller, r.PathValue("id"), secret, claimReqID)
 	if err != nil {
@@ -625,6 +633,7 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 	var wsWriteMu sync.Mutex
 	var lastAlive atomic.Int64
 	var inRemoteWrite atomic.Bool
+	var wsClosed atomic.Bool
 	markAlive := func() {
 		lastAlive.Store(time.Now().UnixNano())
 	}
@@ -661,6 +670,9 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if wsClosed.Load() {
+					return
+				}
 				if !inRemoteWrite.Load() && time.Since(time.Unix(0, lastAlive.Load())) >= h.wsDeadAfter {
 					cancel()
 					return
@@ -668,10 +680,17 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 				if !wsWriteMu.TryLock() {
 					continue
 				}
+				if wsClosed.Load() {
+					wsWriteMu.Unlock()
+					return
+				}
 				_ = wsConn.SetWriteDeadline(time.Time{})
 				err := wsConn.WriteMessage(websocket.PingMessage, nil)
 				wsWriteMu.Unlock()
 				if err != nil {
+					if wsClosed.Load() {
+						return
+					}
 					cancel()
 					return
 				}
@@ -682,6 +701,41 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 	var copyWG sync.WaitGroup
 	var clientHalfClosed atomic.Bool
 	var remoteEOF atomic.Bool
+	var sentHalfClose atomic.Bool
+	var gotClientAck atomic.Bool
+	remoteReadDone := make(chan struct{})
+	remoteCloseWriteDone := make(chan struct{})
+	var remoteCloseWriteOnce sync.Once
+	var remoteWaitOnce sync.Once
+	closeRemoteCloseWrite := func() {
+		remoteCloseWriteOnce.Do(func() {
+			close(remoteCloseWriteDone)
+		})
+	}
+	// 中継役側も half-close 送信後は相手の half-close-ack を受け取るまで閉じない。
+	// remote.Read が終わった後にだけ WaitHalfCloseAck を呼び、NextReader の競合を避ける。
+	startRemoteWait := func() {
+		remoteWaitOnce.Do(func() {
+			copyWG.Add(1)
+			go func() {
+				defer copyWG.Done()
+				select {
+				case <-remoteReadDone:
+				case <-ctx.Done():
+					return
+				}
+				select {
+				case <-remoteCloseWriteDone:
+				case <-ctx.Done():
+					return
+				}
+				if waiter, ok := remote.(halfCloseAckWaiter); ok {
+					waiter.WaitHalfCloseAck()
+				}
+				_ = remote.Close()
+			}()
+		})
+	}
 	copyWG.Add(2)
 
 	// CLI(WS) -> 中継役(remote)
@@ -690,26 +744,53 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 		for {
 			msgType, data, readErr := wsConn.ReadMessage()
 			if readErr != nil {
+				if wsClosed.Load() || (clientHalfClosed.Load() && sentHalfClose.Load()) {
+					return
+				}
 				cancel()
 				return
 			}
 			markAlive()
+			if msgType == websocket.TextMessage && string(data) == halfCloseAckControlMsg {
+				gotClientAck.Store(true)
+				if clientHalfClosed.Load() && remoteEOF.Load() {
+					wsClosed.Store(true)
+					_ = wsConn.Close()
+					return
+				}
+				continue
+			}
 			if clientHalfClosed.Load() {
 				continue
 			}
 			if msgType == websocket.TextMessage && string(data) == halfCloseControlMsg {
-				clientHalfClosed.Store(true)
 				if wc, ok := remote.(writeCloser); ok {
-					if err := wc.CloseWrite(); err != nil {
+					inRemoteWrite.Store(true)
+					err := wc.CloseWrite()
+					markAlive()
+					inRemoteWrite.Store(false)
+					if err != nil {
 						cancel()
 						return
 					}
 				}
-				if remoteEOF.Load() {
+				clientHalfClosed.Store(true)
+				closeRemoteCloseWrite()
+				startRemoteWait()
+				wsWriteMu.Lock()
+				_ = wsConn.SetWriteDeadline(time.Time{})
+				werr := wsConn.WriteMessage(websocket.TextMessage, []byte(halfCloseAckControlMsg))
+				wsWriteMu.Unlock()
+				if werr != nil {
 					cancel()
 					return
 				}
-				// 片方向終端後も Pong と切断を検知できるよう ReadMessage を継続する
+				if sentHalfClose.Load() && gotClientAck.Load() {
+					wsClosed.Store(true)
+					_ = wsConn.Close()
+					return
+				}
+				// 片方向終端後も Pong と切断および half-close-ack を検知できるよう ReadMessage を継続する
 				continue
 			}
 			if msgType != websocket.BinaryMessage || len(data) == 0 {
@@ -730,8 +811,10 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 	// 中継役(remote) -> CLI(WS)
 	// WS への書き込み成功は CLI の生存証拠にならないため markAlive を呼ばない。
 	// touch も直近で CLI の生存が確認できているときだけ呼び、CLI 消失後の貸出延長を防ぐ。
+	// half-close 送信後は相手の half-close-ack を受信するまで wsConn を閉じず、未配信データの消失を防ぐ。
 	go func() {
 		defer copyWG.Done()
+		defer close(remoteReadDone)
 		buf := make([]byte, 32*1024)
 		for {
 			n, readErr := remote.Read(buf)
@@ -751,13 +834,16 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 			if readErr != nil {
 				if errors.Is(readErr, io.EOF) {
 					remoteEOF.Store(true)
+					sentHalfClose.Store(true)
 					wsWriteMu.Lock()
 					_ = wsConn.SetWriteDeadline(time.Time{})
 					werr := wsConn.WriteMessage(websocket.TextMessage, []byte(halfCloseControlMsg))
 					wsWriteMu.Unlock()
-					if werr != nil || clientHalfClosed.Load() {
+					if werr != nil {
 						cancel()
+						return
 					}
+					startRemoteWait()
 					return
 				}
 				cancel()

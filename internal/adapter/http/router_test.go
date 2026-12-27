@@ -1036,3 +1036,66 @@ func TestHandleForwardDoesNotDisconnectBlockedClientSendingPings(t *testing.T) {
 		t.Fatalf("payload mismatch: got %d bytes want %d bytes", got.Len(), len(payload))
 	}
 }
+
+func TestClaimQueuePrefersBodyRequestIDOverHeader(t *testing.T) {
+	caller := domain.CallerIdentity{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}}
+	callers, err := domain.NewCallerAllowlist([]domain.CallerIdentity{caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := memory.NewStore()
+	svc := usecase.NewServer(store, store.LeaseRepo(), store.ReservationRepo(), &blockingRelay{}, hub.New(), fixedVerifier{sub: caller.SPIFFEID}, usecase.ServerOptions{
+		Policy:  newTestPolicy(),
+		Callers: callers,
+		IdleTTL: 60 * time.Minute,
+	})
+	ctx := context.Background()
+	if _, err := svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name: "pi-claim", Hostname: "pi-claim.local", DeviceType: "raspberry-pi-5", Tags: []string{"vertfx-pi"}, Network: "lan",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := svc.AcquireLease(ctx, usecase.AcquireInput{App: "vertfx", Branch: "holder", Tags: []string{"vertfx-pi"}, Caller: caller})
+	if err != nil || holder.Queued {
+		t.Fatalf("holder acquire failed: %v", err)
+	}
+	queued, err := svc.AcquireLease(ctx, usecase.AcquireInput{App: "vertfx", Branch: "waiter", Tags: []string{"vertfx-pi"}, Caller: caller})
+	if err != nil || !queued.Queued {
+		t.Fatalf("waiter should be queued: %v", err)
+	}
+	if _, err := svc.ReleaseLease(ctx, caller, holder.Lease.ID, holder.LeaseSecret); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(httpadapter.NewRouter(svc, ""))
+	defer srv.Close()
+
+	claimOnce := func(headerReqID string) *http.Response {
+		req, _ := http.NewRequest(
+			http.MethodPost,
+			srv.URL+"/api/v1/queue/"+queued.QueueEntry.ID+"/claim",
+			bytes.NewBufferString(`{"request_id":"stable-claim-id"}`),
+		)
+		req.Header.Set("Authorization", "Bearer valid.jwt.token")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Queue-Secret", queued.QueueSecret)
+		req.Header.Set("X-Request-Id", headerReqID)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	resp1 := claimOnce("proxy-generated-id-1")
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("first claim failed: status=%d", resp1.StatusCode)
+	}
+	// Envoy などが X-Request-Id を書き換えても、本文の request_id で冪等になること
+	resp2 := claimOnce("proxy-generated-id-2")
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("second claim with rewritten X-Request-Id should be 200 idempotent, got %d", resp2.StatusCode)
+	}
+}

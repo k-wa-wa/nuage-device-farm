@@ -45,6 +45,9 @@ func NewRelay(
 func (r *Relay) Authenticate(ctx context.Context, rawToken string) (string, error) {
 	sub, err := r.verifier.Verify(ctx, rawToken)
 	if err != nil {
+		if errors.Is(err, domain.ErrAuthUnavailable) {
+			return "", err
+		}
 		return "", fmt.Errorf("%w: %v", domain.ErrUnauthorized, err)
 	}
 	if !slices.Contains(r.allowedIDs, sub) {

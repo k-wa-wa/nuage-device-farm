@@ -148,17 +148,21 @@ func (r *Resolver) Resolve(ctx context.Context, hostname string) (netip.Addr, er
 		if !r.policy.IsAddrAllowed(srcAddr) {
 			continue
 		}
-		addr, ok := parseAResponse(buf[:n], txID, norm)
-		if !ok {
-			continue
+		addrs := parseAResponses(buf[:n], txID, norm)
+		var matched netip.Addr
+		for _, a := range addrs {
+			if r.policy.IsAddrAllowed(a) {
+				matched = a
+				break
+			}
 		}
-		if !r.policy.IsAddrAllowed(addr) {
+		if !matched.IsValid() {
 			continue
 		}
 		r.mu.Lock()
-		r.cache[norm] = addr
+		r.cache[norm] = matched
 		r.mu.Unlock()
-		return addr, nil
+		return matched, nil
 	}
 }
 
@@ -220,6 +224,32 @@ func (r *Resolver) Discover(ctx context.Context) ([]domain.DiscoveredDevice, err
 	}
 
 	found := make(map[string]map[string]struct{})
+	type followupKey struct {
+		addr  netip.Addr
+		qtype uint16
+		name  string
+	}
+	sentFollowup := make(map[followupKey]struct{})
+	sendFollowup := func(dstAddr netip.Addr, qtype uint16, name string) {
+		if !r.policy.IsAddrAllowed(dstAddr) {
+			return
+		}
+		normName := domain.NormalizeHostname(name)
+		if normName == "" {
+			return
+		}
+		key := followupKey{addr: dstAddr, qtype: qtype, name: normName}
+		if _, exists := sentFollowup[key]; exists {
+			return
+		}
+		sentFollowup[key] = struct{}{}
+		pkt, err := buildQueryPacket(randomTXID(), normName, qtype)
+		if err != nil {
+			return
+		}
+		_, _ = conn.WriteToUDP(pkt, &net.UDPAddr{IP: dstAddr.AsSlice(), Port: r.port})
+	}
+
 	buf := make([]byte, 4096)
 	for {
 		n, src, err := conn.ReadFromUDPAddrPort(buf)
@@ -230,7 +260,7 @@ func (r *Resolver) Discover(ctx context.Context) ([]domain.DiscoveredDevice, err
 		if !r.policy.IsAddrAllowed(srcAddr) {
 			continue
 		}
-		hosts, svcs := parseDiscoveryResponse(buf[:n], r.policy)
+		hosts, svcs, srvFollowups, ptrFollowups := parseDiscoveryResponse(buf[:n], r.policy)
 		for _, h := range hosts {
 			set, ok := found[h.hostname]
 			if !ok {
@@ -245,6 +275,12 @@ func (r *Resolver) Discover(ctx context.Context) ([]domain.DiscoveredDevice, err
 				r.cache[h.hostname] = h.addr
 				r.mu.Unlock()
 			}
+		}
+		for _, inst := range srvFollowups {
+			sendFollowup(srcAddr, dnsTypeSRV, inst)
+		}
+		for _, svc := range ptrFollowups {
+			sendFollowup(srcAddr, dnsTypePTR, svc)
 		}
 	}
 
@@ -431,16 +467,17 @@ func parseDNSMessage(msg []byte) (txID uint16, isResp bool, records []dnsRecord,
 	return txID, isResp, records, true
 }
 
-func parseAResponse(msg []byte, expectedTXID uint16, expectedName string) (netip.Addr, bool) {
+func parseAResponses(msg []byte, expectedTXID uint16, expectedName string) []netip.Addr {
 	txID, isResp, records, ok := parseDNSMessage(msg)
 	if !ok || !isResp {
-		return netip.Addr{}, false
+		return nil
 	}
 	// mDNS は ID を 0 で返す実装もあるため、0 以外の場合だけ一致を要求する
 	if txID != 0 && txID != expectedTXID {
-		return netip.Addr{}, false
+		return nil
 	}
 	target := domain.NormalizeHostname(expectedName)
+	var addrs []netip.Addr
 	for _, rr := range records {
 		if rr.rtype != dnsTypeA || len(rr.rdata) != 4 {
 			continue
@@ -450,9 +487,9 @@ func parseAResponse(msg []byte, expectedTXID uint16, expectedName string) (netip
 		}
 		var b [4]byte
 		copy(b[:], rr.rdata)
-		return netip.AddrFrom4(b), true
+		addrs = append(addrs, netip.AddrFrom4(b))
 	}
-	return netip.Addr{}, false
+	return addrs
 }
 
 type hostWithAddr struct {
@@ -460,16 +497,34 @@ type hostWithAddr struct {
 	addr     netip.Addr
 }
 
-func parseDiscoveryResponse(msg []byte, policy domain.Policy) ([]hostWithAddr, []string) {
+func parseDiscoveryResponse(msg []byte, policy domain.Policy) (out []hostWithAddr, svcs []string, srvFollowups []string, ptrFollowups []string) {
 	_, isResp, records, ok := parseDNSMessage(msg)
 	if !ok || !isResp {
-		return nil, nil
+		return nil, nil, nil, nil
 	}
 	addrByHost := make(map[string]netip.Addr)
 	var hosts []string
-	var svcs []string
 	seenHost := make(map[string]struct{})
 	seenSvc := make(map[string]struct{})
+	seenSRV := make(map[string]struct{})
+	seenSRVFollowup := make(map[string]struct{})
+	seenPTRFollowup := make(map[string]struct{})
+
+	addSvc := func(s string) {
+		n := domain.NormalizeHostname(s)
+		if strings.HasPrefix(n, "_") && strings.HasSuffix(n, ".local") {
+			if _, exists := seenSvc[n]; !exists {
+				seenSvc[n] = struct{}{}
+				svcs = append(svcs, n)
+			}
+		}
+	}
+
+	type ptrEntry struct {
+		name   string
+		target string
+	}
+	var ptrEntries []ptrEntry
 
 	for _, rr := range records {
 		switch rr.rtype {
@@ -487,7 +542,9 @@ func parseDiscoveryResponse(msg []byte, policy domain.Policy) ([]hostWithAddr, [
 			if err != nil {
 				continue
 			}
-			addrByHost[h] = addr
+			if _, exists := addrByHost[h]; !exists {
+				addrByHost[h] = addr
+			}
 			if _, exists := seenHost[h]; !exists {
 				seenHost[h] = struct{}{}
 				hosts = append(hosts, h)
@@ -495,6 +552,11 @@ func parseDiscoveryResponse(msg []byte, policy domain.Policy) ([]hostWithAddr, [
 		case dnsTypeSRV:
 			if len(rr.rdata) < 7 {
 				continue
+			}
+			rrName := domain.NormalizeHostname(rr.name)
+			seenSRV[rrName] = struct{}{}
+			if idx := strings.Index(rrName, "._"); idx >= 0 {
+				addSvc(rrName[idx+1:])
 			}
 			target, _, valid := decodeDNSName(msg, rr.rdOff+6)
 			if !valid {
@@ -510,18 +572,40 @@ func parseDiscoveryResponse(msg []byte, policy domain.Policy) ([]hostWithAddr, [
 			}
 		case dnsTypePTR:
 			n := domain.NormalizeHostname(rr.name)
-			if strings.HasPrefix(n, "_") && strings.HasSuffix(n, ".local") {
-				if _, exists := seenSvc[n]; !exists {
-					seenSvc[n] = struct{}{}
-					svcs = append(svcs, n)
-				}
+			if n != "_services._dns-sd._udp.local" {
+				addSvc(n)
+			}
+			if target, _, valid := decodeDNSName(msg, rr.rdOff); valid {
+				ptrEntries = append(ptrEntries, ptrEntry{name: n, target: domain.NormalizeHostname(target)})
 			}
 		}
 	}
 
-	out := make([]hostWithAddr, 0, len(hosts))
+	// 付加レコード（SRV）が応答に含まれない PTR だけの場合、送信元へ追加問い合わせする
+	for _, p := range ptrEntries {
+		if p.target == "" || !strings.HasSuffix(p.target, ".local") {
+			continue
+		}
+		if p.name == "_services._dns-sd._udp.local" {
+			if strings.HasPrefix(p.target, "_") {
+				if _, exists := seenPTRFollowup[p.target]; !exists {
+					seenPTRFollowup[p.target] = struct{}{}
+					ptrFollowups = append(ptrFollowups, p.target)
+				}
+			}
+			continue
+		}
+		if _, hasSRV := seenSRV[p.target]; !hasSRV {
+			if _, exists := seenSRVFollowup[p.target]; !exists {
+				seenSRVFollowup[p.target] = struct{}{}
+				srvFollowups = append(srvFollowups, p.target)
+			}
+		}
+	}
+
+	out = make([]hostWithAddr, 0, len(hosts))
 	for _, h := range hosts {
 		out = append(out, hostWithAddr{hostname: h, addr: addrByHost[h]})
 	}
-	return out, svcs
+	return out, svcs, srvFollowups, ptrFollowups
 }
