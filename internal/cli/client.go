@@ -380,12 +380,23 @@ type tcpWriteCloser interface {
 	CloseWrite() error
 }
 
+const defaultBridgePingInterval = 15 * time.Second
+
 // BridgeTCPAndWS はローカル TCP 接続と WebSocket 接続のバイト列を双方向に中継する。
 // 背圧による切断を防ぐため、データ読み書きおよび pong 応答には期限を付けない。
 // 送信が詰まっている間に ping が届いても受信を止めないよう、pong 応答は別 goroutine へ逃がし、
-// 送信中であれば省く。
+// 送信中であれば省く。さらに別 goroutine から定期 ping を送り、受け手が詰まっていても
+// 予約サーバーへ生存を伝える。
 // TCP の片方向終端（EOF / CloseWrite）は WebSocket の TextMessage 制御フレームで相手へ伝える。
 func BridgeTCPAndWS(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *websocket.Conn) error {
+	return BridgeTCPAndWSWithPingInterval(ctx, tcpConn, wsConn, defaultBridgePingInterval)
+}
+
+// BridgeTCPAndWSWithPingInterval は定期 ping 間隔を指定して双方向中継を行う。
+func BridgeTCPAndWSWithPingInterval(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *websocket.Conn, pingInterval time.Duration) error {
+	if pingInterval <= 0 {
+		pingInterval = defaultBridgePingInterval
+	}
 	bctx, cancel := context.WithCancel(ctx)
 	defer func() {
 		cancel()
@@ -424,6 +435,8 @@ func BridgeTCPAndWS(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *web
 	}
 
 	go func() {
+		ticker := time.NewTicker(pingInterval)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-bctx.Done():
@@ -434,6 +447,18 @@ func BridgeTCPAndWS(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *web
 				}
 				_ = wsConn.SetWriteDeadline(time.Time{})
 				err := wsConn.WriteControl(websocket.PongMessage, []byte(data), time.Time{})
+				wsWriteMu.Unlock()
+				if err != nil {
+					setErr(err)
+					cancel()
+					return
+				}
+			case <-ticker.C:
+				if !wsWriteMu.TryLock() {
+					continue
+				}
+				_ = wsConn.SetWriteDeadline(time.Time{})
+				err := wsConn.WriteControl(websocket.PingMessage, nil, time.Time{})
 				wsWriteMu.Unlock()
 				if err != nil {
 					setErr(err)

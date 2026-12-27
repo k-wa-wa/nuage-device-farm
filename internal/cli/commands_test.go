@@ -535,3 +535,67 @@ func TestAcquireWaitCleansUpQueueOnPermanentError(t *testing.T) {
 		t.Fatalf("expected queue cleaned up after permanent error, got %d entries", len(qAfter))
 	}
 }
+
+func TestAcquireWaitRetriesOnTransient401AndAcquires(t *testing.T) {
+	url, jwtFile, svc, closeFn := setupCLIServer(t)
+	defer closeFn()
+	ctx := context.Background()
+	caller := domain.CallerIdentity{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}}
+
+	holder, err := svc.AcquireLease(ctx, usecase.AcquireInput{App: "vertfx", Branch: "holder", Tags: []string{"vertfx-pi"}, Caller: caller})
+	if err != nil || holder.Queued {
+		t.Fatalf("holder acquire failed: %v", err)
+	}
+
+	var acqCount atomic.Int32
+	var queueGetCount atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/leases/acquire" {
+			if acqCount.Add(1) <= 2 {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"temporary unauthorized","code":"unauthorized"}`))
+				return
+			}
+		}
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/queue/") {
+			c := queueGetCount.Add(1)
+			if c <= 2 {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"temporary unauthorized","code":"unauthorized"}`))
+				return
+			}
+			if c == 3 {
+				_, _ = svc.ReleaseLease(ctx, caller, holder.Lease.ID, holder.LeaseSecret)
+			}
+		}
+		targetReq, _ := http.NewRequestWithContext(r.Context(), r.Method, url+r.URL.RequestURI(), r.Body)
+		targetReq.Header = r.Header.Clone()
+		resp, err := http.DefaultClient.Do(targetReq)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vs := range resp.Header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxy.Close()
+
+	var out, errBuf bytes.Buffer
+	code := cli.Run(ctx, []string{
+		"acquire", "--server", proxy.URL, "--jwt-file", jwtFile,
+		"--app", "vertfx", "--branch", "feat/retry-401", "--tag", "vertfx-pi",
+		"--wait", "--poll", "30ms", "--json",
+	}, &out, &errBuf)
+	if code != cli.ExitOK {
+		t.Fatalf("expected ExitOK after transient 401s, got %d stderr=%s", code, errBuf.String())
+	}
+	if acqCount.Load() < 3 || queueGetCount.Load() < 3 {
+		t.Fatalf("expected retries on 401: acq=%d queueGet=%d", acqCount.Load(), queueGetCount.Load())
+	}
+}

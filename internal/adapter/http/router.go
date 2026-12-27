@@ -624,6 +624,7 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 
 	var wsWriteMu sync.Mutex
 	var lastAlive atomic.Int64
+	var inRemoteWrite atomic.Bool
 	markAlive := func() {
 		lastAlive.Store(time.Now().UnixNano())
 	}
@@ -649,8 +650,9 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 		_ = remote.Close()
 	}()
 
-	// 無通信 SSH が途中のプロキシに切られないよう ping を送り、同時に無応答相手を検知する。
-	// データ書き込み中（背圧）はスキップし、生存判定も行わないことで正常な背圧での誤切断を防ぐ。
+	// 無通信 SSH が途中のプロキシに切られないよう ping を送り、同時に相手からの受信が途絶えた無応答接続を検知する。
+	// 中継役側への書き込みで ReadMessage が止まっている間 (inRemoteWrite) は誤切断しない。
+	// 相手からの受信確認は wsWriteMu の空き状況に依存せず判定し、連続送信中の消失も検知する。
 	go func() {
 		ticker := time.NewTicker(h.wsPingInterval)
 		defer ticker.Stop()
@@ -659,13 +661,12 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if !wsWriteMu.TryLock() {
-					continue
-				}
-				if time.Since(time.Unix(0, lastAlive.Load())) >= h.wsDeadAfter {
-					wsWriteMu.Unlock()
+				if !inRemoteWrite.Load() && time.Since(time.Unix(0, lastAlive.Load())) >= h.wsDeadAfter {
 					cancel()
 					return
+				}
+				if !wsWriteMu.TryLock() {
+					continue
 				}
 				_ = wsConn.SetWriteDeadline(time.Time{})
 				err := wsConn.WriteMessage(websocket.PingMessage, nil)
@@ -715,7 +716,11 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			touch()
-			if _, writeErr := remote.Write(data); writeErr != nil {
+			inRemoteWrite.Store(true)
+			_, writeErr := remote.Write(data)
+			markAlive()
+			inRemoteWrite.Store(false)
+			if writeErr != nil {
 				cancel()
 				return
 			}
@@ -723,13 +728,17 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// 中継役(remote) -> CLI(WS)
+	// WS への書き込み成功は CLI の生存証拠にならないため markAlive を呼ばない。
+	// touch も直近で CLI の生存が確認できているときだけ呼び、CLI 消失後の貸出延長を防ぐ。
 	go func() {
 		defer copyWG.Done()
 		buf := make([]byte, 32*1024)
 		for {
 			n, readErr := remote.Read(buf)
 			if n > 0 {
-				touch()
+				if time.Since(time.Unix(0, lastAlive.Load())) < h.wsDeadAfter {
+					touch()
+				}
 				wsWriteMu.Lock()
 				_ = wsConn.SetWriteDeadline(time.Time{})
 				writeErr := wsConn.WriteMessage(websocket.BinaryMessage, buf[:n])
@@ -738,7 +747,6 @@ func (h *ServerHandler) handleForward(w http.ResponseWriter, r *http.Request) {
 					cancel()
 					return
 				}
-				markAlive()
 			}
 			if readErr != nil {
 				if errors.Is(readErr, io.EOF) {

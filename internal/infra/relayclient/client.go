@@ -210,6 +210,8 @@ func (c *Client) DialForward(ctx context.Context, network, hostname, deviceType 
 // HalfCloseControlMessage は WebSocket 上で TCP の片方向終端（CloseWrite）を伝える制御テキストである。
 const HalfCloseControlMessage = "half-close"
 
+const defaultWSStreamPingInterval = 15 * time.Second
+
 // WSStream は WebSocket 接続を io.ReadWriteCloser として扱う。
 // CloseWrite にも対応し、片方向終端を相手側へ伝える。
 type WSStream struct {
@@ -225,8 +227,16 @@ type WSStream struct {
 // NewWSStream は WebSocket バイナリストリームを生成する。
 // 背圧による切断を防ぐため、データ読み書きおよび pong 応答には期限を付けない。
 // 送信が詰まっている間に ping が届いても受信を止めないよう、pong 応答は別 goroutine へ逃がし、
-// 送信中であれば省く。
+// 送信中であれば省く。さらに定期 ping を送り、サーバー→CLI 側が詰まっていても中継役へ生存を伝える。
 func NewWSStream(conn *websocket.Conn) *WSStream {
+	return NewWSStreamWithPingInterval(conn, defaultWSStreamPingInterval)
+}
+
+// NewWSStreamWithPingInterval は ping 間隔を指定して WSStream を生成する。
+func NewWSStreamWithPingInterval(conn *websocket.Conn, pingInterval time.Duration) *WSStream {
+	if pingInterval <= 0 {
+		pingInterval = defaultWSStreamPingInterval
+	}
 	s := &WSStream{
 		conn:   conn,
 		pongCh: make(chan string, 1),
@@ -240,6 +250,8 @@ func NewWSStream(conn *websocket.Conn) *WSStream {
 		return nil
 	})
 	go func() {
+		ticker := time.NewTicker(pingInterval)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-s.closed:
@@ -250,6 +262,17 @@ func NewWSStream(conn *websocket.Conn) *WSStream {
 				}
 				_ = s.conn.SetWriteDeadline(time.Time{})
 				err := s.conn.WriteControl(websocket.PongMessage, []byte(data), time.Time{})
+				s.mu.Unlock()
+				if err != nil {
+					_ = s.Close()
+					return
+				}
+			case <-ticker.C:
+				if !s.mu.TryLock() {
+					continue
+				}
+				_ = s.conn.SetWriteDeadline(time.Time{})
+				err := s.conn.WriteControl(websocket.PingMessage, nil, time.Time{})
 				s.mu.Unlock()
 				if err != nil {
 					_ = s.Close()

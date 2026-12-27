@@ -86,6 +86,8 @@ func writeErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, domain.ErrUnauthorized):
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+	case errors.Is(err, domain.ErrAuthUnavailable):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 	case errors.Is(err, domain.ErrForbidden):
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 	case errors.Is(err, domain.ErrPolicyDenied):
@@ -209,6 +211,7 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 
 	var wsWriteMu sync.Mutex
 	var lastAlive atomic.Int64
+	var inTCPWrite atomic.Bool
 	markAlive := func() {
 		lastAlive.Store(time.Now().UnixNano())
 	}
@@ -228,8 +231,9 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 		return wsConn.WriteControl(websocket.PongMessage, []byte(appData), time.Time{})
 	})
 
-	// 無通信時の接続維持のため ping を送り、同時に無応答相手を検知する。
-	// データ書き込み中（背圧）はスキップし、生存判定も行わないことで正常な背圧での誤切断を防ぐ。
+	// 無通信時の接続維持のため ping を送り、同時に相手からの受信が途絶えた無応答接続を検知する。
+	// デバイス側への書き込みで ReadMessage が止まっている間 (inTCPWrite) は誤切断しない。
+	// 相手からの受信確認は wsWriteMu の空き状況に依存せず判定し、連続送信中の消失も検知する。
 	go func() {
 		ticker := time.NewTicker(h.wsPingInterval)
 		defer ticker.Stop()
@@ -238,13 +242,12 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if !wsWriteMu.TryLock() {
-					continue
-				}
-				if time.Since(time.Unix(0, lastAlive.Load())) >= h.wsDeadAfter {
-					wsWriteMu.Unlock()
+				if !inTCPWrite.Load() && time.Since(time.Unix(0, lastAlive.Load())) >= h.wsDeadAfter {
 					cancel()
 					return
+				}
+				if !wsWriteMu.TryLock() {
+					continue
 				}
 				_ = wsConn.SetWriteDeadline(time.Time{})
 				err := wsConn.WriteMessage(websocket.PingMessage, nil)
@@ -293,7 +296,11 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 			if msgType != websocket.BinaryMessage || len(data) == 0 {
 				continue
 			}
-			if _, writeErr := tcpConn.Write(data); writeErr != nil {
+			inTCPWrite.Store(true)
+			_, writeErr := tcpConn.Write(data)
+			markAlive()
+			inTCPWrite.Store(false)
+			if writeErr != nil {
 				cancel()
 				return
 			}
@@ -301,6 +308,7 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// デバイス(TCP) -> サーバー(WS)
+	// WS への書き込み成功は相手の生存証拠にならないため、ここでは markAlive を呼ばない。
 	go func() {
 		defer copyWG.Done()
 		buf := make([]byte, 32*1024)
@@ -315,7 +323,6 @@ func (h *Handler) handleForward(w http.ResponseWriter, r *http.Request) {
 					cancel()
 					return
 				}
-				markAlive()
 			}
 			if readErr != nil {
 				if errors.Is(readErr, io.EOF) {

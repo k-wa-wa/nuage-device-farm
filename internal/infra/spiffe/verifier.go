@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+
+	"github.com/k-wa-wa/nuage-device-farm/internal/domain"
 )
 
 const (
@@ -72,11 +74,12 @@ type Verifier struct {
 	leeway   time.Duration
 	nowFunc  func() time.Time
 
-	mu          sync.Mutex
-	keys        map[string]jwkEntry
-	lastSuccess time.Time
-	lastAttempt time.Time
-	inflight    *inflightFetch
+	mu           sync.Mutex
+	keys         map[string]jwkEntry
+	lastSuccess  time.Time
+	lastAttempt  time.Time
+	lastFetchErr error
+	inflight     *inflightFetch
 }
 
 // Option は Verifier の設定オプションである。
@@ -217,7 +220,11 @@ func (v *Verifier) getKey(ctx context.Context, kid string) (jwkEntry, error) {
 	}
 
 	if !v.lastAttempt.IsZero() && now.Sub(v.lastAttempt) < v.cooldown {
+		lastErr := v.lastFetchErr
 		v.mu.Unlock()
+		if lastErr != nil {
+			return jwkEntry{}, fmt.Errorf("%w: jwks refresh cooldown active for kid %q", domain.ErrAuthUnavailable, kid)
+		}
 		return jwkEntry{}, fmt.Errorf("jwks refresh cooldown active for kid %q", kid)
 	}
 
@@ -235,8 +242,10 @@ func (v *Verifier) getKey(ctx context.Context, kid string) (jwkEntry, error) {
 	if err == nil {
 		v.keys = newKeys
 		v.lastSuccess = doneAt
+		v.lastFetchErr = nil
 	} else {
-		err = fmt.Errorf("failed to fetch jwks: %w", err)
+		err = fmt.Errorf("%w: failed to fetch jwks: %v", domain.ErrAuthUnavailable, err)
+		v.lastFetchErr = err
 		if !v.isCacheFreshLocked(doneAt) {
 			v.keys = make(map[string]jwkEntry)
 		}

@@ -30,6 +30,8 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusForbidden, errorResponse{Error: err.Error(), Code: "policy_denied"})
 	case errors.Is(err, domain.ErrUnauthorized):
 		writeJSON(w, http.StatusUnauthorized, errorResponse{Error: err.Error(), Code: "unauthorized"})
+	case errors.Is(err, domain.ErrAuthUnavailable):
+		writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: err.Error(), Code: "auth_unavailable"})
 	case errors.Is(err, domain.ErrForbidden):
 		writeJSON(w, http.StatusForbidden, errorResponse{Error: err.Error(), Code: "forbidden"})
 	case errors.Is(err, domain.ErrNotFound):

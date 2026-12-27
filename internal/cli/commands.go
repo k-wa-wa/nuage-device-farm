@@ -211,6 +211,14 @@ func isRetryableAcquireErr(err error) bool {
 	return true
 }
 
+func isRetryableWaitErr(err error) bool {
+	if isRetryableAcquireErr(err) {
+		return true
+	}
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized
+}
+
 func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("acquire", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -237,6 +245,10 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	reqID := newRequestID("acq")
 	var res AcquireResponse
 	const maxAcquireRetries = 3
+	maxWaitBackoff := 5 * time.Second
+	if *pollInterval > 0 && *pollInterval < maxWaitBackoff {
+		maxWaitBackoff = *pollInterval
+	}
 	for attempt := 0; ; attempt++ {
 		res, err = c.AcquireWithRequestID(ctx, *app, *branch, tags, reqID)
 		if err == nil {
@@ -245,12 +257,19 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		if ctx.Err() != nil {
 			return ExitInterrupted
 		}
-		if !isRetryableAcquireErr(err) || attempt >= maxAcquireRetries {
+		retryable := isRetryableAcquireErr(err)
+		if *wait {
+			retryable = isRetryableWaitErr(err)
+		}
+		if !retryable || (!*wait && attempt >= maxAcquireRetries) {
 			fmt.Fprintln(stderr, err)
 			return ExitCodeForError(err)
 		}
 		fmt.Fprintf(stderr, "貸出要求に一時的なエラーが発生したため再試行する: %v\n", err)
 		waitDur := time.Duration(attempt+1) * 500 * time.Millisecond
+		if *wait && waitDur > maxWaitBackoff {
+			waitDur = maxWaitBackoff
+		}
 		select {
 		case <-ctx.Done():
 			return ExitInterrupted
@@ -287,7 +306,7 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 					if ctx.Err() != nil {
 						return ExitInterrupted
 					}
-					if isRetryableAcquireErr(err) {
+					if isRetryableWaitErr(err) {
 						fmt.Fprintf(stderr, "順番待ち確認に失敗したため再試行する: %v\n", err)
 						continue
 					}
@@ -305,7 +324,7 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 						if ctx.Err() != nil {
 							return ExitInterrupted
 						}
-						if isRetryableAcquireErr(err) {
+						if isRetryableWaitErr(err) {
 							fmt.Fprintf(stderr, "順番待ちの受取に失敗したため再試行する: %v\n", err)
 							continue
 						}

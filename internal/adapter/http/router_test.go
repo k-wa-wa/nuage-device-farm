@@ -634,3 +634,405 @@ func TestCheckDeviceHealthSeparatesRelayUnavailable(t *testing.T) {
 		t.Fatalf("expected down/relay_unavailable, got status=%s kind=%s", dev.HealthStatus, dev.HealthErrorKind)
 	}
 }
+
+type streamingSilentRelay struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (r *streamingSilentRelay) CheckHealth(context.Context, string, string, string) (usecase.HealthCheckResult, error) {
+	return usecase.HealthCheckResult{Healthy: true, Message: "正常"}, nil
+}
+func (r *streamingSilentRelay) Discover(context.Context, string) ([]domain.DiscoveredDevice, error) {
+	return nil, nil
+}
+func (r *streamingSilentRelay) DialForward(context.Context, string, string, string, int) (io.ReadWriteCloser, error) {
+	c1, c2 := net.Pipe()
+	go func() {
+		defer c2.Close()
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-r.closed:
+				return
+			case <-ticker.C:
+				if _, err := c2.Write([]byte("log-line\n")); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	return &notifyCloseConn{Conn: c1, onClose: func() {
+		r.once.Do(func() { close(r.closed) })
+	}}, nil
+}
+
+func TestHandleForwardDisconnectsSilentClientWhileDeviceStreams(t *testing.T) {
+	relay := &streamingSilentRelay{closed: make(chan struct{})}
+	caller := domain.CallerIdentity{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}}
+	callers, err := domain.NewCallerAllowlist([]domain.CallerIdentity{caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := memory.NewStore()
+	svc := usecase.NewServer(store, store.LeaseRepo(), store.ReservationRepo(), relay, hub.New(), fixedVerifier{sub: caller.SPIFFEID}, usecase.ServerOptions{
+		Policy:  newTestPolicy(),
+		Callers: callers,
+		IdleTTL: 60 * time.Minute,
+	})
+	ctx := context.Background()
+	if _, err := svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name: "pi-stream-silent", Hostname: "pi-stream-silent.local", DeviceType: "raspberry-pi-5", Tags: []string{"vertfx-pi"}, Network: "lan",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acq, err := svc.AcquireLease(ctx, usecase.AcquireInput{App: "vertfx", Branch: "stream-silent", Tags: []string{"vertfx-pi"}, Caller: caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(httpadapter.NewRouter(svc, "", httpadapter.WithWSKeepalive(40*time.Millisecond, 160*time.Millisecond)))
+	defer srv.Close()
+
+	upstreamAddr := strings.TrimPrefix(srv.URL, "http://")
+	proxyLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyLn.Close()
+	go func() {
+		clientTCP, aerr := proxyLn.Accept()
+		if aerr != nil {
+			return
+		}
+		defer clientTCP.Close()
+		upTCP, derr := net.Dial("tcp4", upstreamAddr)
+		if derr != nil {
+			return
+		}
+		defer upTCP.Close()
+		done := make(chan struct{}, 2)
+		go func() { _, _ = io.Copy(upTCP, clientTCP); done <- struct{}{} }()
+		go func() { _, _ = io.Copy(clientTCP, upTCP); done <- struct{}{} }()
+		<-done
+	}()
+
+	rawConn, err := net.Dial("tcp4", proxyLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawConn.Close()
+	var wsKeyBytes [16]byte
+	if _, err := rand.Read(wsKeyBytes[:]); err != nil {
+		t.Fatal(err)
+	}
+	wsKey := base64.StdEncoding.EncodeToString(wsKeyBytes[:])
+	upgradeReq := "GET /api/v1/leases/" + acq.Lease.ID + "/forward?port=22 HTTP/1.1\r\n" +
+		"Host: " + proxyLn.Addr().String() + "\r\n" +
+		"Upgrade: websocket\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: " + wsKey + "\r\n" +
+		"Sec-WebSocket-Version: 13\r\n" +
+		"Authorization: Bearer valid.jwt.token\r\n" +
+		"X-Lease-Secret: " + acq.LeaseSecret + "\r\n\r\n"
+	if _, err := rawConn.Write([]byte(upgradeReq)); err != nil {
+		t.Fatal(err)
+	}
+	respBuf := make([]byte, 1024)
+	n, err := rawConn.Read(respBuf)
+	if err != nil || !strings.Contains(string(respBuf[:n]), "101 Switching Protocols") {
+		t.Fatalf("expected 101 upgrade, got %q err=%v", string(respBuf[:n]), err)
+	}
+
+	// デバイスがログを流し続けていても、CLI からの応答が無ければ確実に切断される
+	select {
+	case <-relay.closed:
+		// OK
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected server to disconnect silent client even while device streams data")
+	}
+}
+
+type slowWriteRelay struct {
+	started chan struct{}
+	release chan struct{}
+	done    chan struct{}
+	want    int
+	got     bytes.Buffer
+	mu      sync.Mutex
+	once    sync.Once
+}
+
+func (r *slowWriteRelay) CheckHealth(context.Context, string, string, string) (usecase.HealthCheckResult, error) {
+	return usecase.HealthCheckResult{Healthy: true, Message: "正常"}, nil
+}
+func (r *slowWriteRelay) Discover(context.Context, string) ([]domain.DiscoveredDevice, error) {
+	return nil, nil
+}
+func (r *slowWriteRelay) DialForward(context.Context, string, string, string, int) (io.ReadWriteCloser, error) {
+	c1, c2 := net.Pipe()
+	go func() {
+		defer c2.Close()
+		defer close(r.done)
+		r.once.Do(func() { close(r.started) })
+		<-r.release
+		buf := make([]byte, r.want)
+		n, _ := io.ReadFull(c2, buf)
+		r.mu.Lock()
+		r.got.Write(buf[:n])
+		r.mu.Unlock()
+	}()
+	return c1, nil
+}
+
+func TestHandleForwardDoesNotDisconnectDuringSlowDeviceWrite(t *testing.T) {
+	payload := bytes.Repeat([]byte("S"), 256*1024)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	relay := &slowWriteRelay{started: started, release: release, done: done, want: len(payload)}
+	caller := domain.CallerIdentity{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}}
+	callers, err := domain.NewCallerAllowlist([]domain.CallerIdentity{caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := memory.NewStore()
+	svc := usecase.NewServer(store, store.LeaseRepo(), store.ReservationRepo(), relay, hub.New(), fixedVerifier{sub: caller.SPIFFEID}, usecase.ServerOptions{
+		Policy:  newTestPolicy(),
+		Callers: callers,
+		IdleTTL: 60 * time.Minute,
+	})
+	ctx := context.Background()
+	if _, err := svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name: "pi-slow", Hostname: "pi-slow.local", DeviceType: "raspberry-pi-5", Tags: []string{"vertfx-pi"}, Network: "lan",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acq, err := svc.AcquireLease(ctx, usecase.AcquireInput{App: "vertfx", Branch: "slow-write", Tags: []string{"vertfx-pi"}, Caller: caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(httpadapter.NewRouter(svc, "", httpadapter.WithWSKeepalive(40*time.Millisecond, 120*time.Millisecond)))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/leases/" + acq.Lease.ID + "/forward?port=22"
+	headers := http.Header{
+		"Authorization":  []string{"Bearer valid.jwt.token"},
+		"X-Lease-Secret": []string{acq.LeaseSecret},
+	}
+	wsConn, _, err := websocket.DefaultDialer.Dial(wsURL, headers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsConn.Close()
+
+	// 1 回目の書き込みが remote.Write でブロックする
+	if err := wsConn.WriteMessage(websocket.BinaryMessage, payload); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	// 死活閾値 (120ms) の 3 倍以上デバイス側を止める
+	time.Sleep(400 * time.Millisecond)
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("device did not finish reading after release")
+	}
+	relay.mu.Lock()
+	gotLen := relay.got.Len()
+	gotEqual := bytes.Equal(relay.got.Bytes(), payload)
+	relay.mu.Unlock()
+	if !gotEqual {
+		t.Fatalf("expected all %d bytes delivered after slow write, got %d", len(payload), gotLen)
+	}
+}
+
+type failNthGetLeaseRepo struct {
+	usecase.LeaseRepository
+	calls atomic.Int32
+	fail  int32
+}
+
+func (f *failNthGetLeaseRepo) GetByID(ctx context.Context, id string) (domain.Lease, error) {
+	if f.calls.Add(1) == f.fail {
+		return domain.Lease{}, io.ErrUnexpectedEOF
+	}
+	return f.LeaseRepository.GetByID(ctx, id)
+}
+
+func TestOpenForwardTransientDBErrorDoesNotReturn410(t *testing.T) {
+	caller := domain.CallerIdentity{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}}
+	callers, err := domain.NewCallerAllowlist([]domain.CallerIdentity{caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := memory.NewStore()
+	flaky := &failNthGetLeaseRepo{LeaseRepository: store.LeaseRepo(), fail: 0}
+	svc := usecase.NewServer(store, flaky, store.ReservationRepo(), &blockingRelay{}, hub.New(), fixedVerifier{sub: caller.SPIFFEID}, usecase.ServerOptions{
+		Policy:  newTestPolicy(),
+		Callers: callers,
+		IdleTTL: 60 * time.Minute,
+	})
+	ctx := context.Background()
+	if _, err := svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name: "pi-recheck", Hostname: "pi-recheck.local", DeviceType: "raspberry-pi-5", Tags: []string{"vertfx-pi"}, Network: "lan",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acq, err := svc.AcquireLease(ctx, usecase.AcquireInput{App: "vertfx", Branch: "recheck", Tags: []string{"vertfx-pi"}, Caller: caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(httpadapter.NewRouter(svc, ""))
+	defer srv.Close()
+
+	// 1 回目 (authorizeLease) は通し、2 回目 (DialForward 後の再確認) だけ DB 一時エラーにする
+	flaky.calls.Store(0)
+	flaky.fail = 2
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/leases/" + acq.Lease.ID + "/forward?port=22"
+	headers := http.Header{
+		"Authorization":  []string{"Bearer valid.jwt.token"},
+		"X-Lease-Secret": []string{acq.LeaseSecret},
+	}
+	_, resp, err := websocket.DefaultDialer.Dial(wsURL, headers)
+	if err == nil {
+		t.Fatal("expected dial to fail on transient DB error")
+	}
+	if resp == nil || resp.StatusCode != http.StatusInternalServerError {
+		code := 0
+		if resp != nil {
+			code = resp.StatusCode
+		}
+		t.Fatalf("expected 500 on transient DB error during OpenForward recheck, got %d (must not be 410)", code)
+	}
+}
+
+type authUnavailableVerifier struct{}
+
+func (authUnavailableVerifier) Verify(context.Context, string) (string, error) {
+	return "", domain.ErrAuthUnavailable
+}
+
+func TestAuthenticateReturns503OnAuthUnavailable(t *testing.T) {
+	caller := domain.CallerIdentity{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}}
+	callers, err := domain.NewCallerAllowlist([]domain.CallerIdentity{caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := memory.NewStore()
+	svc := usecase.NewServer(store, store.LeaseRepo(), store.ReservationRepo(), &blockingRelay{}, hub.New(), authUnavailableVerifier{}, usecase.ServerOptions{
+		Policy:  newTestPolicy(),
+		Callers: callers,
+		IdleTTL: 60 * time.Minute,
+	})
+	srv := httptest.NewServer(httpadapter.NewRouter(svc, ""))
+	defer srv.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/leases/acquire", bytes.NewBufferString(`{"app":"vertfx","branch":"main","tags":[]}`))
+	req.Header.Set("Authorization", "Bearer some.jwt.token")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for ErrAuthUnavailable, got %d", resp.StatusCode)
+	}
+}
+
+func TestHandleForwardDoesNotDisconnectBlockedClientSendingPings(t *testing.T) {
+	// デバイスが 4 MiB を流し、CLI の受け手が死活閾値 (150ms) の 3 倍以上読まなくても、
+	// CLI 側からの定期 ping が届く限り誤切断されず全量届くこと。
+	payloadSize := 4 * 1024 * 1024
+	payload := make([]byte, payloadSize)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	relay := &bulkStreamRelay{data: payload}
+
+	caller := domain.CallerIdentity{SPIFFEID: "spiffe://nuage/host/atelier/device-farm", AllowedApps: []string{"vertfx"}}
+	callers, err := domain.NewCallerAllowlist([]domain.CallerIdentity{caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := memory.NewStore()
+	svc := usecase.NewServer(store, store.LeaseRepo(), store.ReservationRepo(), relay, hub.New(), fixedVerifier{sub: caller.SPIFFEID}, usecase.ServerOptions{
+		Policy:  newTestPolicy(),
+		Callers: callers,
+		IdleTTL: 60 * time.Minute,
+	})
+	ctx := context.Background()
+	if _, err := svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name: "pi-bp-ping", Hostname: "pi-bp-ping.local", DeviceType: "raspberry-pi-5", Tags: []string{"vertfx-pi"}, Network: "lan",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acq, err := svc.AcquireLease(ctx, usecase.AcquireInput{App: "vertfx", Branch: "bp-ping", Tags: []string{"vertfx-pi"}, Caller: caller})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(httpadapter.NewRouter(svc, "", httpadapter.WithWSKeepalive(40*time.Millisecond, 150*time.Millisecond)))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/leases/" + acq.Lease.ID + "/forward?port=22"
+	headers := http.Header{
+		"Authorization":  []string{"Bearer valid.jwt.token"},
+		"X-Lease-Secret": []string{acq.LeaseSecret},
+	}
+	wsConn, _, err := websocket.DefaultDialer.Dial(wsURL, headers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsConn.Close()
+
+	stopPing := make(chan struct{})
+	pingDone := make(chan struct{})
+	go func() {
+		defer close(pingDone)
+		ticker := time.NewTicker(40 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPing:
+				return
+			case <-ticker.C:
+				_ = wsConn.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second))
+			}
+		}
+	}()
+
+	var got bytes.Buffer
+	_, first, err := wsConn.ReadMessage()
+	if err != nil {
+		close(stopPing)
+		<-pingDone
+		t.Fatalf("first read failed: %v", err)
+	}
+	got.Write(first)
+
+	// 死活閾値 (150ms) を大きく超える 500ms だけ受け手を止める
+	time.Sleep(500 * time.Millisecond)
+
+	for got.Len() < len(payload) {
+		msgType, chunk, err := wsConn.ReadMessage()
+		if err != nil {
+			close(stopPing)
+			<-pingDone
+			t.Fatalf("read stopped early at %d/%d bytes: %v", got.Len(), len(payload), err)
+		}
+		if msgType == websocket.BinaryMessage {
+			got.Write(chunk)
+		}
+	}
+	close(stopPing)
+	<-pingDone
+	if !bytes.Equal(got.Bytes(), payload) {
+		t.Fatalf("payload mismatch: got %d bytes want %d bytes", got.Len(), len(payload))
+	}
+}

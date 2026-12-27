@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 
+	"github.com/k-wa-wa/nuage-device-farm/internal/domain"
 	"github.com/k-wa-wa/nuage-device-farm/internal/infra/spiffe"
 )
 
@@ -109,5 +111,37 @@ func TestVerifierRejectsBadAuth(t *testing.T) {
 				t.Fatalf("expected failure for %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestVerifierMarksJWKSFailureAsAuthUnavailable(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	k1, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	v := spiffe.NewVerifier(
+		srv.URL,
+		"device-farm",
+		spiffe.WithNowFunc(func() time.Time { return now }),
+		spiffe.WithCooldown(5*time.Second),
+	)
+	tok := signEC(t, "kid-1", k1, jwt.RegisteredClaims{
+		Subject:   "spiffe://nuage/host/atelier/device-farm",
+		Audience:  jwt.ClaimStrings{"device-farm"},
+		ExpiresAt: jwt.NewNumericDate(now.Add(5 * time.Minute)),
+	})
+
+	// 1 回目: JWKS 取得失敗
+	_, err := v.Verify(context.Background(), tok)
+	if !errors.Is(err, domain.ErrAuthUnavailable) {
+		t.Fatalf("expected ErrAuthUnavailable on JWKS failure, got %v", err)
+	}
+	// 2 回目: 失敗直後のクールダウン中も ErrAuthUnavailable
+	_, err = v.Verify(context.Background(), tok)
+	if !errors.Is(err, domain.ErrAuthUnavailable) {
+		t.Fatalf("expected ErrAuthUnavailable during failure cooldown, got %v", err)
 	}
 }

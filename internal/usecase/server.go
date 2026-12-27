@@ -121,6 +121,9 @@ func (s *Server) Policy() domain.Policy {
 func (s *Server) Authenticate(ctx context.Context, rawToken string) (domain.CallerIdentity, error) {
 	sub, err := s.verifier.Verify(ctx, rawToken)
 	if err != nil {
+		if errors.Is(err, domain.ErrAuthUnavailable) {
+			return domain.CallerIdentity{}, err
+		}
 		return domain.CallerIdentity{}, fmt.Errorf("%w: %v", domain.ErrUnauthorized, err)
 	}
 	id, ok := s.callers.Lookup(sub)
@@ -850,13 +853,21 @@ func (s *Server) OpenForward(
 		return nil, nil, domain.ErrLeaseExpired
 	}
 	recheck, err := s.leases.GetByID(ctx, leaseID)
-	if err != nil || !recheck.IsValidAt(s.now()) {
+	if err != nil {
+		_ = remote.Close()
+		return nil, nil, err
+	}
+	if !recheck.IsValidAt(s.now()) {
 		_ = remote.Close()
 		s.reconcileBestEffort(context.Background())
 		return nil, nil, domain.ErrLeaseExpired
 	}
 	recheckDev, err := s.devices.GetByID(ctx, recheck.DeviceID)
-	if err != nil || recheckDev.Disabled || recheckDev.Hostname != dev.Hostname || recheckDev.DeviceType != dev.DeviceType {
+	if err != nil {
+		_ = remote.Close()
+		return nil, nil, err
+	}
+	if recheckDev.Disabled || recheckDev.Hostname != dev.Hostname || recheckDev.DeviceType != dev.DeviceType {
 		_ = remote.Close()
 		return nil, nil, fmt.Errorf("%w: デバイスの状態が変わったため接続できない", domain.ErrConflict)
 	}
