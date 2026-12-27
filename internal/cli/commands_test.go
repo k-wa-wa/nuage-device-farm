@@ -599,3 +599,37 @@ func TestAcquireWaitRetriesOnTransient401AndAcquires(t *testing.T) {
 		t.Fatalf("expected retries on 401: acq=%d queueGet=%d", acqCount.Load(), queueGetCount.Load())
 	}
 }
+
+func TestAcquireWaitFailsFastOnJWTConfigErrors(t *testing.T) {
+	url, _, _, closeFn := setupCLIServer(t)
+	defer closeFn()
+
+	t.Setenv("DEVICE_FARM_JWT_FILE", "")
+
+	// 1. --jwt-file 未設定は即座に終了コード 2
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel1()
+	var errBuf bytes.Buffer
+	code := cli.Run(ctx1, []string{
+		"acquire", "--server", url,
+		"--app", "vertfx", "--branch", "feat/no-jwt", "--tag", "vertfx-pi",
+		"--wait", "--poll", "30ms",
+	}, &bytes.Buffer{}, &errBuf)
+	if code != cli.ExitUsage {
+		t.Fatalf("expected ExitUsage (2) for missing jwt-file, got %d stderr=%s", code, errBuf.String())
+	}
+
+	// 2. 存在しない JWT ファイルは短い上限で終了コード 2
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	errBuf.Reset()
+	missingPath := filepath.Join(t.TempDir(), "does-not-exist.jwt")
+	code = cli.Run(ctx2, []string{
+		"acquire", "--server", url, "--jwt-file", missingPath,
+		"--app", "vertfx", "--branch", "feat/missing-jwt", "--tag", "vertfx-pi",
+		"--wait", "--poll", "30ms",
+	}, &bytes.Buffer{}, &errBuf)
+	if code != cli.ExitUsage {
+		t.Fatalf("expected ExitUsage (2) for nonexistent jwt-file, got %d stderr=%s", code, errBuf.String())
+	}
+}

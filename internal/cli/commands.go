@@ -9,12 +9,15 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/k-wa-wa/nuage-device-farm/internal/infra/spiffe"
 )
 
 type boolFlag interface {
@@ -201,14 +204,24 @@ func isRetryableAcquireErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, spiffe.ErrTokenFileNotConfigured) ||
+		errors.Is(err, spiffe.ErrTokenFileInvalid) {
 		return false
 	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
 		return apiErr.Status == http.StatusTooManyRequests || apiErr.Status >= 500
 	}
-	return true
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 func isRetryableWaitErr(err error) bool {
@@ -236,6 +249,10 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		fmt.Fprintln(stderr, "--app と --branch は必須である")
 		return ExitUsage
 	}
+	if strings.TrimSpace(*jwtFile) == "" {
+		fmt.Fprintln(stderr, spiffe.ErrTokenFileNotConfigured)
+		return ExitUsage
+	}
 	c, err := NewClient(*server, *jwtFile)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -245,10 +262,12 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	reqID := newRequestID("acq")
 	var res AcquireResponse
 	const maxAcquireRetries = 3
+	const maxTokenFileRetries = 3
 	maxWaitBackoff := 5 * time.Second
 	if *pollInterval > 0 && *pollInterval < maxWaitBackoff {
 		maxWaitBackoff = *pollInterval
 	}
+	tokenErrCount := 0
 	for attempt := 0; ; attempt++ {
 		res, err = c.AcquireWithRequestID(ctx, *app, *branch, tags, reqID)
 		if err == nil {
@@ -257,6 +276,22 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		if ctx.Err() != nil {
 			return ExitInterrupted
 		}
+		if errors.Is(err, spiffe.ErrTokenFileInvalid) {
+			tokenErrCount++
+			if tokenErrCount >= maxTokenFileRetries {
+				fmt.Fprintln(stderr, err)
+				return ExitUsage
+			}
+			fmt.Fprintf(stderr, "JWT ファイルの読み取りに失敗したため再試行する: %v\n", err)
+			waitDur := time.Duration(tokenErrCount) * 200 * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return ExitInterrupted
+			case <-time.After(waitDur):
+			}
+			continue
+		}
+		tokenErrCount = 0
 		retryable := isRetryableAcquireErr(err)
 		if *wait {
 			retryable = isRetryableWaitErr(err)
@@ -294,6 +329,7 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 			cancel()
 		}()
 
+		tokenErrCount = 0
 		ticker := time.NewTicker(*pollInterval)
 		defer ticker.Stop()
 		for {
@@ -306,6 +342,16 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 					if ctx.Err() != nil {
 						return ExitInterrupted
 					}
+					if errors.Is(err, spiffe.ErrTokenFileInvalid) {
+						tokenErrCount++
+						if tokenErrCount >= maxTokenFileRetries {
+							fmt.Fprintln(stderr, err)
+							return ExitUsage
+						}
+						fmt.Fprintf(stderr, "JWT ファイルの読み取りに失敗したため再試行する: %v\n", err)
+						continue
+					}
+					tokenErrCount = 0
 					if isRetryableWaitErr(err) {
 						fmt.Fprintf(stderr, "順番待ち確認に失敗したため再試行する: %v\n", err)
 						continue
@@ -317,6 +363,7 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 					fmt.Fprintln(stderr, err)
 					return ExitCodeForError(err)
 				}
+				tokenErrCount = 0
 				if q.Status == "assigned" || (q.Status == "claimed" && claimAttempted) {
 					claimAttempted = true
 					claimed, err := c.ClaimQueueWithRequestID(ctx, qid, qsec, claimReqID)
@@ -324,6 +371,16 @@ func cmdAcquire(ctx context.Context, args []string, stdout, stderr io.Writer) in
 						if ctx.Err() != nil {
 							return ExitInterrupted
 						}
+						if errors.Is(err, spiffe.ErrTokenFileInvalid) {
+							tokenErrCount++
+							if tokenErrCount >= maxTokenFileRetries {
+								fmt.Fprintln(stderr, err)
+								return ExitUsage
+							}
+							fmt.Fprintf(stderr, "JWT ファイルの読み取りに失敗したため再試行する: %v\n", err)
+							continue
+						}
+						tokenErrCount = 0
 						if isRetryableWaitErr(err) {
 							fmt.Fprintf(stderr, "順番待ちの受取に失敗したため再試行する: %v\n", err)
 							continue

@@ -1,10 +1,18 @@
 package spiffe
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"time"
+)
+
+var (
+	// ErrTokenFileNotConfigured は JWT ファイルパスが未設定であることを示す。
+	ErrTokenFileNotConfigured = errors.New("JWT ファイルパスが未設定である")
+	// ErrTokenFileInvalid は JWT ファイルの読み取り失敗または形式不正を示す。
+	ErrTokenFileInvalid = errors.New("JWT ファイルを読み取れない")
 )
 
 // ReadTokenFile は spiffe-helper が書き出す JWT-SVID ファイルを毎回読み込む。
@@ -12,7 +20,7 @@ import (
 func ReadTokenFile(path string) (string, error) {
 	p := strings.TrimSpace(path)
 	if p == "" {
-		return "", fmt.Errorf("JWT ファイルパスが未設定である")
+		return "", ErrTokenFileNotConfigured
 	}
 	var lastErr error
 	for i := 0; i < 3; i++ {
@@ -30,7 +38,7 @@ func ReadTokenFile(path string) (string, error) {
 		}
 		lastErr = fmt.Errorf("JWT ファイル %s の内容が空または不正な形式である", p)
 	}
-	return "", lastErr
+	return "", fmt.Errorf("%w: %w", ErrTokenFileInvalid, lastErr)
 }
 
 func isJWTFormat(s string) bool {

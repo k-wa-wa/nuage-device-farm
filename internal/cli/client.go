@@ -61,6 +61,9 @@ func ExitCodeForError(err error) int {
 	if errors.Is(err, context.Canceled) {
 		return ExitInterrupted
 	}
+	if errors.Is(err, spiffe.ErrTokenFileNotConfigured) || errors.Is(err, spiffe.ErrTokenFileInvalid) {
+		return ExitUsage
+	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
 		switch apiErr.Status {
