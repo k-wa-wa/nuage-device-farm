@@ -344,11 +344,9 @@ func (c *Client) DialForwardWS(ctx context.Context, leaseID, secret string, remo
 
 // BridgeTCPAndWS はローカル TCP 接続と WebSocket 接続のバイト列を双方向に中継する。
 // 背圧による切断を防ぐため、データ読み書きおよび pong 応答には期限を付けない。
+// 送信が詰まっている間に ping が届いても受信を止めないよう、pong 応答は別 goroutine へ逃がし、
+// 送信中であれば省く。
 func BridgeTCPAndWS(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *websocket.Conn) error {
-	wsConn.SetPingHandler(func(appData string) error {
-		return wsConn.WriteControl(websocket.PongMessage, []byte(appData), time.Time{})
-	})
-
 	bctx, cancel := context.WithCancel(ctx)
 	defer func() {
 		cancel()
@@ -361,8 +359,37 @@ func BridgeTCPAndWS(ctx context.Context, tcpConn io.ReadWriteCloser, wsConn *web
 		_ = wsConn.Close()
 	}()
 
+	pongCh := make(chan string, 1)
+	wsConn.SetPingHandler(func(appData string) error {
+		select {
+		case pongCh <- appData:
+		default:
+		}
+		return nil
+	})
+
 	var wsWriteMu sync.Mutex
 	errCh := make(chan error, 2)
+
+	go func() {
+		for {
+			select {
+			case <-bctx.Done():
+				return
+			case data := <-pongCh:
+				if !wsWriteMu.TryLock() {
+					continue
+				}
+				_ = wsConn.SetWriteDeadline(time.Time{})
+				err := wsConn.WriteControl(websocket.PongMessage, []byte(data), time.Time{})
+				wsWriteMu.Unlock()
+				if err != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
 
 	// TCP -> WS
 	go func() {

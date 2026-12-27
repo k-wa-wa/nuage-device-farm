@@ -209,18 +209,51 @@ func (c *Client) DialForward(ctx context.Context, network, hostname, deviceType 
 
 // WSStream は WebSocket 接続を io.ReadWriteCloser として扱う。
 type WSStream struct {
-	conn   *websocket.Conn
-	mu     sync.Mutex
-	reader io.Reader
+	conn      *websocket.Conn
+	mu        sync.Mutex
+	reader    io.Reader
+	pongCh    chan string
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 // NewWSStream は WebSocket バイナリストリームを生成する。
 // 背圧による切断を防ぐため、データ読み書きおよび pong 応答には期限を付けない。
+// 送信が詰まっている間に ping が届いても受信を止めないよう、pong 応答は別 goroutine へ逃がし、
+// 送信中であれば省く。
 func NewWSStream(conn *websocket.Conn) *WSStream {
+	s := &WSStream{
+		conn:   conn,
+		pongCh: make(chan string, 1),
+		closed: make(chan struct{}),
+	}
 	conn.SetPingHandler(func(appData string) error {
-		return conn.WriteControl(websocket.PongMessage, []byte(appData), time.Time{})
+		select {
+		case s.pongCh <- appData:
+		default:
+		}
+		return nil
 	})
-	return &WSStream{conn: conn}
+	go func() {
+		for {
+			select {
+			case <-s.closed:
+				return
+			case data := <-s.pongCh:
+				if !s.mu.TryLock() {
+					continue
+				}
+				_ = s.conn.SetWriteDeadline(time.Time{})
+				err := s.conn.WriteControl(websocket.PongMessage, []byte(data), time.Time{})
+				s.mu.Unlock()
+				if err != nil {
+					_ = s.Close()
+					return
+				}
+			}
+		}
+	}()
+	return s
 }
 
 func (s *WSStream) Read(p []byte) (int, error) {
@@ -257,9 +290,10 @@ func (s *WSStream) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// Close は送信側のロック (s.mu) を待たず即座に下位接続を閉じ、詰まった Write を解除する。
 func (s *WSStream) Close() error {
-	s.mu.Lock()
-	_ = s.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
-	s.mu.Unlock()
+	s.closeOnce.Do(func() {
+		close(s.closed)
+	})
 	return s.conn.Close()
 }
