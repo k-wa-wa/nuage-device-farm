@@ -9,21 +9,26 @@ import {
   computeDefaultWindowStart,
   computeInitialBookingRange,
   computeVisibleDateLabel,
+  computeVisibleDateValue,
   defaultEndFromSlot,
   findInitialTabCell,
   findNextSelectableCell,
   findOverlappingLease,
   floorToHour,
+  formatDateInputValue,
   formatWindowRangeLabel,
   isSlotOccupied,
   isSlotPast,
   isSlotSelectable,
+  joinLocalDateTime,
   MS_PER_HOUR,
   MS_PER_MINUTE,
   normalizeSlotRange,
   NOW_LEAD_HOURS,
+  parseDateInputToWindowStart,
   shouldFollowNowWindow,
   SLOT_MS,
+  splitLocalDateTime,
   timeToX,
   xToSlotMs,
 } from './timeline'
@@ -79,6 +84,21 @@ describe('timeline coordinate helpers', () => {
     assert.equal(computeVisibleDateLabel(start, 2 * pxPerHour, pxPerHour), '12/28')
     assert.equal(computeVisibleDateLabel(start, 3 * pxPerHour, pxPerHour), '12/29')
     assert.equal(computeVisibleDateLabel(start, 27 * pxPerHour, pxPerHour), '12/30')
+    assert.equal(computeVisibleDateValue(start, 0, pxPerHour), '2026-12-28')
+    assert.equal(computeVisibleDateValue(start, 3 * pxPerHour, pxPerHour), '2026-12-29')
+  })
+
+  it('日付入力値の整形・解析・日時分割結合が正しく動く', () => {
+    const day = new Date(2027, 0, 15, 0, 0, 0, 0).getTime()
+    assert.equal(formatDateInputValue(day), '2027-01-15')
+    assert.equal(parseDateInputToWindowStart('2027-01-15'), day)
+    assert.equal(parseDateInputToWindowStart('2026-02-31'), null)
+    assert.equal(parseDateInputToWindowStart('invalid'), null)
+    assert.deepEqual(splitLocalDateTime('2026-12-28T13:45'), {
+      date: '2026-12-28',
+      time: '13:45',
+    })
+    assert.equal(joinLocalDateTime('2026-12-28', '13:45'), '2026-12-28T13:45')
   })
 
   it('手動スクロールしていない間だけ、390px と 1440px の表示幅で「今」が見えるように追従させる', () => {

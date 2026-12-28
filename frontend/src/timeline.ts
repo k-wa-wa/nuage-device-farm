@@ -123,6 +123,64 @@ export function computeVisibleDateLabel(
 }
 
 /**
+ * 横スクロール位置から、表の左端に見えている時刻の日付（YYYY-MM-DD）を返す。
+ */
+export function computeVisibleDateValue(
+  windowStartMs: number,
+  scrollLeftPx: number,
+  pxPerHour: number,
+): string {
+  const safeScroll = Math.max(0, scrollLeftPx)
+  const safePx = pxPerHour > 0 ? pxPerHour : 64
+  const visibleStartMs = windowStartMs + (safeScroll / safePx) * MS_PER_HOUR
+  return formatDateInputValue(visibleStartMs)
+}
+
+/**
+ * ローカルタイムの時刻（ms）を `input[type="date"]` 用の `YYYY-MM-DD` に整形する。
+ */
+export function formatDateInputValue(ms: number): string {
+  const d = new Date(ms)
+  const y = String(d.getFullYear()).padStart(4, '0')
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+/**
+ * `input[type="date"]` の `YYYY-MM-DD` をローカルタイム当日 00:00 の ms へ変換する。
+ * 不正な形式や実在しない日付（例: 2026-02-31）は null を返す。
+ */
+export function parseDateInputToWindowStart(value: string): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim())
+  if (!m) return null
+  const year = Number(m[1])
+  const month = Number(m[2])
+  const day = Number(m[3])
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null
+  const d = new Date(year, month - 1, day, 0, 0, 0, 0)
+  if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) {
+    return null
+  }
+  return d.getTime()
+}
+
+/**
+ * `YYYY-MM-DDTHH:mm` を日付部と時刻部に分ける。
+ */
+export function splitLocalDateTime(value: string): { date: string; time: string } {
+  const [date = '', time = ''] = value.split('T')
+  return { date, time: time.slice(0, 5) }
+}
+
+/**
+ * 日付部と時刻部を `YYYY-MM-DDTHH:mm` に結合する。
+ */
+export function joinLocalDateTime(date: string, time: string): string {
+  return `${date}T${time}`
+}
+
+/**
  * スロット [slotMs, slotMs + SLOT_MS) が完全に過去かを判定する。
  * 現在時刻を含む進行中のスロットは過去扱いしない。
  */

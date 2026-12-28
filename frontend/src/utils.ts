@@ -215,6 +215,24 @@ export function resolveTagInputError(
 }
 
 /**
+ * 死活監視エラー種別を画面向けの文言に変換する。
+ * デバイス本体と中継役の不調は画面では区別せず、どちらも「デバイスに接続できません」とする。
+ */
+export function healthErrorLabel(kind: string): string {
+  switch (kind) {
+    case 'dns_not_found':
+      return '名前が引けません'
+    case 'relay_unavailable':
+    case 'unreachable':
+      return 'デバイスに接続できません'
+    case 'policy_denied':
+      return '許可範囲外です'
+    default:
+      return '状態未確認'
+  }
+}
+
+/**
  * 予約モーダルの見出しと対象デバイス選択欄の表示有無を決める。
  * カードから開いたとき（lockDevice=true）や台が 1 台以下のときは選択欄を出さない。
  */

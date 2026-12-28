@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
-import { Plus } from 'lucide-react'
+import { Calendar, Plus } from 'lucide-react'
 import {
   buildDeviceBands,
   buildHourTicks,
   clampSlotRangeEnd,
   computeInitialBookingRange,
   computeVisibleDateLabel,
+  computeVisibleDateValue,
   findInitialTabCell,
   findNextSelectableCell,
   formatClock,
@@ -14,6 +15,7 @@ import {
   isSlotSelectable,
   MS_PER_HOUR,
   normalizeSlotRange,
+  parseDateInputToWindowStart,
   shouldFollowNowWindow,
   SLOT_MINUTES,
   SLOT_MS,
@@ -44,12 +46,14 @@ interface TimelineBoardProps {
   windowHours: number
   nowMs: number
   focusNowSignal: number
+  focusWindowStartSignal: number
   userPanned: boolean
   modalOpen: boolean
   focusAfterBooking: FocusAfterBookingTarget | null
   onConsumeFocusAfterBooking: () => void
   focusAfterRelease: FocusAfterReleaseTarget | null
   onConsumeFocusAfterRelease: () => void
+  onSelectDate: (targetWindowStartMs: number) => void
   onFollowNowWindow: (nowMs: number) => void
   onUserPan: () => void
   onSelectDevice: (view: DeviceView) => void
@@ -87,12 +91,14 @@ export function TimelineBoard({
   windowHours,
   nowMs,
   focusNowSignal,
+  focusWindowStartSignal,
   userPanned,
   modalOpen,
   focusAfterBooking,
   onConsumeFocusAfterBooking,
   focusAfterRelease,
   onConsumeFocusAfterRelease,
+  onSelectDate,
   onFollowNowWindow,
   onUserPan,
   onSelectDevice,
@@ -108,6 +114,7 @@ export function TimelineBoard({
   const deviceButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
   const didInitialScrollRef = useRef(false)
   const lastFocusSignalRef = useRef(focusNowSignal)
+  const lastWindowStartSignalRef = useRef(focusWindowStartSignal)
   const programmaticScrollRef = useRef(false)
   const expectedScrollLeftRef = useRef<number | null>(null)
   const savedScrollLeftRef = useRef<number | null>(null)
@@ -170,6 +177,10 @@ export function TimelineBoard({
 
   const visibleDateLabel = useMemo(
     () => computeVisibleDateLabel(windowStartMs, scrollLeft, pxPerHour),
+    [windowStartMs, scrollLeft, pxPerHour],
+  )
+  const visibleDateValue = useMemo(
+    () => computeVisibleDateValue(windowStartMs, scrollLeft, pxPerHour),
     [windowStartMs, scrollLeft, pxPerHour],
   )
 
@@ -279,6 +290,13 @@ export function TimelineBoard({
       scrollToNow()
     }
   }, [nowX, focusNowSignal, scrollToNow])
+
+  useEffect(() => {
+    if (lastWindowStartSignalRef.current !== focusWindowStartSignal) {
+      lastWindowStartSignalRef.current = focusWindowStartSignal
+      applyProgrammaticScroll(0)
+    }
+  }, [focusWindowStartSignal, applyProgrammaticScroll])
 
   // 開いたまま時刻が進んだとき、人が手動で送っていなければ「今」が可視幅から外れる前に追従させる。
   useEffect(() => {
@@ -627,9 +645,40 @@ export function TimelineBoard({
         {/* 時刻目盛りヘッダー */}
         <div className="df-tl-header">
           <div ref={cornerRef} className="df-tl-corner">
-            <span className="df-tl-corner-label df-mono df-tabular">
-              {visibleDateLabel}
-            </span>
+            <label className="df-tl-date-picker">
+              <span className="df-tl-date-label df-mono df-tabular">
+                {visibleDateLabel}
+              </span>
+              <Calendar size={13} className="df-tl-date-icon" aria-hidden="true" />
+              <input
+                type="date"
+                className="df-tl-date-input"
+                aria-label="表示する日付を選択"
+                value={visibleDateValue}
+                onClick={(e) => {
+                  try {
+                    e.currentTarget.showPicker?.()
+                  } catch {
+                    // showPicker 非対応または制限環境ではブラウザ既定動作に任せる
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    try {
+                      e.currentTarget.showPicker?.()
+                    } catch {
+                      // 同上
+                    }
+                  }
+                }}
+                onChange={(e) => {
+                  const nextStart = parseDateInputToWindowStart(e.target.value)
+                  if (nextStart !== null) {
+                    onSelectDate(nextStart)
+                  }
+                }}
+              />
+            </label>
           </div>
           <div className="df-tl-axis" style={{ width: `${trackWidth}px` }}>
             {ticks.map((t) => (
@@ -821,7 +870,7 @@ export function TimelineBoard({
             )
           })}
 
-          {/* 台の追加行 */}
+          {/* デバイスの追加行 */}
           <div className="df-tl-add-row">
             <button
               type="button"
@@ -832,7 +881,7 @@ export function TimelineBoard({
               }}
             >
               <Plus size={16} aria-hidden="true" />
-              <span>台を追加</span>
+              <span>デバイスを追加</span>
             </button>
             <div className="df-tl-add-fill" style={{ width: `${trackWidth}px` }} aria-hidden="true" />
           </div>

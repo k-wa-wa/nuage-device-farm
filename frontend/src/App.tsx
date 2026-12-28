@@ -75,6 +75,7 @@ function DeviceFarmMain() {
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [windowStartMs, setWindowStartMs] = useState(() => computeDefaultWindowStart(Date.now()))
   const [focusNowSignal, setFocusNowSignal] = useState(0)
+  const [focusWindowStartSignal, setFocusWindowStartSignal] = useState(0)
   const [userPanned, setUserPanned] = useState(false)
   const [focusAfterBooking, setFocusAfterBooking] = useState<FocusAfterBookingTarget | null>(null)
   const [focusAfterRelease, setFocusAfterRelease] = useState<FocusAfterReleaseTarget | null>(null)
@@ -198,6 +199,12 @@ function DeviceFarmMain() {
     setWindowStartMs(computeDefaultWindowStart(current))
     setFocusNowSignal((n) => n + 1)
   }
+
+  const handleSelectDate = useCallback((targetWindowStartMs: number) => {
+    setUserPanned(true)
+    setWindowStartMs(targetWindowStartMs)
+    setFocusWindowStartSignal((n) => n + 1)
+  }, [])
 
   const handleFollowNowWindow = useCallback((currentMs: number) => {
     setWindowStartMs(computeDefaultWindowStart(currentMs))
@@ -450,12 +457,14 @@ function DeviceFarmMain() {
                 windowHours={WINDOW_HOURS}
                 nowMs={nowMs}
                 focusNowSignal={focusNowSignal}
+                focusWindowStartSignal={focusWindowStartSignal}
                 userPanned={userPanned}
                 modalOpen={anyModalOpen}
                 focusAfterBooking={focusAfterBooking}
                 onConsumeFocusAfterBooking={handleConsumeFocusAfterBooking}
                 focusAfterRelease={focusAfterRelease}
                 onConsumeFocusAfterRelease={handleConsumeFocusAfterRelease}
+                onSelectDate={handleSelectDate}
                 onFollowNowWindow={handleFollowNowWindow}
                 onUserPan={handleUserPan}
                 onSelectDevice={(view) => setDeviceDetailId(view.device.id)}
@@ -472,19 +481,6 @@ function DeviceFarmMain() {
                 }}
                 onAddDevice={() => setDeviceModal({ mode: 'create', device: null })}
               />
-
-              <div className="df-legend" aria-label="帯の凡例">
-                <span className="df-legend-item">
-                  <span className="df-legend-swatch df-legend-lease" aria-hidden="true" />
-                  使用中
-                </span>
-                <span className="df-legend-item">
-                  <span className="df-legend-swatch df-legend-reservation" aria-hidden="true" />
-                  予約
-                </span>
-                <span className="df-legend-hint df-legend-hint-pc">空いた所を押すかドラッグして予約</span>
-                <span className="df-legend-hint df-legend-hint-sp">空いた所を押して予約</span>
-              </div>
             </section>
 
             {queue.length > 0 && (

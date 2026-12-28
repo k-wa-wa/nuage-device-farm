@@ -167,6 +167,10 @@ export function formatUiMessage(raw: string): string {
     .replace(/である$/, 'です。')
     .replace(/ない$/, 'ません。')
     .replace(/した$/, 'しました。')
+  // 画面ではデバイス本体と中継役の不調を区別しない（「中継役」を出さない）。
+  if (out.includes('中継役')) {
+    return 'デバイスに接続できませんでした。'
+  }
   return out
 }
 

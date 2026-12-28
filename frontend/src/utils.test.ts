@@ -5,6 +5,7 @@ import {
   formatDeviceHeading,
   formatDeviceOptionLabel,
   formatTimelineDeviceName,
+  healthErrorLabel,
   normalizeTag,
   resolveHostInputState,
   resolveReservationModalTarget,
@@ -235,5 +236,20 @@ describe('formatApiError', () => {
       formatApiError(new SyntaxError("Unexpected token '<'"), '情報の取得に失敗しました。'),
       '情報の取得に失敗しました。',
     )
+  })
+
+  it('サーバーから「中継役」を含む文が来ても画面には出さない', () => {
+    const err = new ApiError(500, 'relay_error', '中継役の機器探索が失敗した')
+    const msg = formatApiError(err, '取得に失敗しました。')
+    assert.equal(msg.includes('中継役'), false)
+    assert.equal(msg, 'デバイスに接続できませんでした。')
+  })
+})
+
+describe('healthErrorLabel', () => {
+  it('relay_unavailable と unreachable をどちらも「デバイスに接続できません」にする', () => {
+    assert.equal(healthErrorLabel('relay_unavailable'), 'デバイスに接続できません')
+    assert.equal(healthErrorLabel('unreachable'), 'デバイスに接続できません')
+    assert.equal(healthErrorLabel('dns_not_found'), '名前が引けません')
   })
 })

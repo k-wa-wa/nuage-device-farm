@@ -62,10 +62,13 @@ async function waitForOverview(baseUrl, pred, timeoutMs = 20000) {
   throw new Error('timeout waiting for overview condition')
 }
 
-function toLocalInputValue(ms) {
+function toLocalDateAndTime(ms) {
   const d = new Date(ms)
   const p = (n) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`
+  return {
+    date: `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`,
+    time: `${p(d.getHours())}:${p(d.getMinutes())}`,
+  }
 }
 
 class CDP {
@@ -437,8 +440,8 @@ async function main() {
     await waitForSelector(cdp, '.df-tl-scroll')
     await sleep(500)
 
-    const futureStartVal = toLocalInputValue(Date.now() + 20 * 3600 * 1000)
-    const futureEndVal = toLocalInputValue(Date.now() + 21 * 3600 * 1000)
+    const futureStartParts = toLocalDateAndTime(Date.now() + 20 * 3600 * 1000)
+    const futureEndParts = toLocalDateAndTime(Date.now() + 21 * 3600 * 1000)
     const futureResult = await evalJS(
       cdp,
       `(async () => {
@@ -456,8 +459,13 @@ async function main() {
         }
         const nameInput = document.querySelector('[role="dialog"] input[type="text"], [role="dialog"] input:not([type])')
         setVal(nameInput, 'e2e-future')
-        setVal(document.querySelector('#res-start'), ${JSON.stringify(futureStartVal)})
-        setVal(document.querySelector('#res-end'), ${JSON.stringify(futureEndVal)})
+        setVal(document.querySelector('#res-start-date'), ${JSON.stringify(futureStartParts.date)})
+        setVal(document.querySelector('#res-start-time'), ${JSON.stringify(futureStartParts.time)})
+        setVal(document.querySelector('#res-end-date'), ${JSON.stringify(futureEndParts.date)})
+        setVal(document.querySelector('#res-end-time'), ${JSON.stringify(futureEndParts.time)})
+        const hasDatePickers =
+          document.querySelector('#res-start-date')?.type === 'date' &&
+          document.querySelector('#res-end-date')?.type === 'date'
         const submitBtn = [...document.querySelectorAll('[role="dialog"] .nui-modal-footer button')].find(b => b.textContent.includes('予約する'))
         submitBtn.click()
         const end = Date.now() + 8000
@@ -470,6 +478,7 @@ async function main() {
         const cr = document.querySelector('.df-tl-corner').getBoundingClientRect()
         const sr = scroller.getBoundingClientRect()
         return {
+          hasDatePickers,
           isBand: active?.getAttribute('data-band'),
           scrollLeft: scroller.scrollLeft,
           activeLeft: ar ? ar.left : null,
@@ -479,10 +488,146 @@ async function main() {
         }
       })()`,
     )
+    assert.equal(futureResult.hasDatePickers, true, 'reservation modal should use type=date pickers')
     assert.equal(futureResult.isBand, 'true', 'focus should move to the future band')
     assert.ok(
       futureResult.activeLeft >= futureResult.visLeft - 1 && futureResult.activeLeft < futureResult.visRight,
       `future band should be scrolled into view: left=${futureResult.activeLeft}, vis=[${futureResult.visLeft}, ${futureResult.visRight}]`,
+    )
+
+    // 5. inbox-3: 文言（「デバイス」）、帯 1 色と凡例削除、カレンダー日付ジャンプ、中継役の非表示
+    const ov = await waitForJSON(`${baseUrl}/api/v1/overview`)
+    const farDay = new Date(Date.now() + 10 * 24 * 3600 * 1000)
+    farDay.setHours(10, 0, 0, 0)
+    const farEnd = new Date(farDay.getTime() + 2 * 3600 * 1000)
+    const farResResp = await fetch(`${baseUrl}/api/v1/reservations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        device_id: ov.devices[3].device.id,
+        reserved_by: 'e2e-far-day',
+        note: '',
+        mode: 'window',
+        starts_at: farDay.toISOString(),
+        ends_at: farEnd.toISOString(),
+      }),
+    })
+    assert.equal(farResResp.ok, true, 'failed to create far-day reservation')
+    const farDateValue = toLocalDateAndTime(farDay.getTime()).date
+    const farDayShort = `${farDay.getMonth() + 1}/${farDay.getDate()}`
+    // 作成した予約をすぐ反映するため再読み込みする
+    await cdp.send('Page.navigate', { url: baseUrl })
+    await waitForSelector(cdp, '.df-tl-scroll')
+    await sleep(400)
+
+    const uiChecks = await evalJS(
+      cdp,
+      `(async () => {
+        const bodyText = document.body.innerText
+        const legend = document.querySelector('.df-legend')
+        const leaseBand = document.querySelector('.df-tl-band-lease')
+        const resBand = document.querySelector('.df-tl-band-reservation')
+        const openResBand = document.querySelector('.df-tl-band-reservation[data-open-ended="true"]')
+        const leaseBg = leaseBand ? getComputedStyle(leaseBand, '::before').backgroundColor : null
+        const resBg = resBand ? getComputedStyle(resBand, '::before').backgroundColor : null
+        const leaseBorder = leaseBand ? getComputedStyle(leaseBand).borderLeftColor : null
+        const resBorder = resBand ? getComputedStyle(resBand).borderLeftColor : null
+        const leaseRightStyle = leaseBand ? getComputedStyle(leaseBand).borderRightStyle : null
+        const openResRightStyle = openResBand ? getComputedStyle(openResBand).borderRightStyle : null
+        const leaseAria = leaseBand?.getAttribute('aria-label') || ''
+        const resAria = resBand?.getAttribute('aria-label') || ''
+
+        // 上部の日付カレンダーで 10 日後へ移動
+        const dateInput = document.querySelector('.df-tl-date-input')
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+        setter.call(dateInput, ${JSON.stringify(farDateValue)})
+        dateInput.dispatchEvent(new Event('input', { bubbles: true }))
+        dateInput.dispatchEvent(new Event('change', { bubbles: true }))
+        await new Promise(r => setTimeout(r, 300))
+        const afterJumpText = document.body.innerText
+        const afterJumpDateLabel = document.querySelector('.df-tl-date-label')?.textContent?.trim()
+
+        // 「今」ボタンで戻れること
+        document.querySelector('.df-now-btn').click()
+        await new Promise(r => setTimeout(r, 300))
+        const nowLineVisible = Boolean(document.querySelector('.df-tl-now-line'))
+
+        return {
+          hasAddDevice: bodyText.includes('デバイスを追加'),
+          hasOldAddUnit: bodyText.includes('台を追加'),
+          hasOldSelectUnit: bodyText.includes('予約する台'),
+          hasRelayText: bodyText.includes('中継役'),
+          hasLegend: Boolean(legend),
+          leaseBg,
+          resBg,
+          leaseBorder,
+          resBorder,
+          leaseRightStyle,
+          openResRightStyle,
+          leaseAria,
+          resAria,
+          afterJumpHasFarRes: afterJumpText.includes('e2e-far-day'),
+          afterJumpDateLabel,
+          nowLineVisible,
+        }
+      })()`,
+    )
+    assert.equal(uiChecks.hasAddDevice, true, 'should show デバイスを追加')
+    assert.equal(uiChecks.hasOldAddUnit, false, 'should not show 台を追加')
+    assert.equal(uiChecks.hasOldSelectUnit, false, 'should not show 予約する台')
+    assert.equal(uiChecks.hasRelayText, false, 'should not show 中継役 anywhere in UI')
+    assert.equal(uiChecks.hasLegend, false, 'legend should be removed')
+    assert.equal(uiChecks.leaseBg, uiChecks.resBg, 'lease and reservation bands should share one background color')
+    assert.equal(uiChecks.leaseBorder, uiChecks.resBorder, 'lease and reservation bands should share one border color')
+    assert.equal(uiChecks.leaseRightStyle, 'dashed', 'lease band should keep dashed right border')
+    assert.equal(uiChecks.openResRightStyle, 'dashed', 'until_released reservation band should keep dashed right border')
+    assert.ok(uiChecks.leaseAria.includes('使用中'), 'lease aria-label should include 使用中')
+    assert.ok(uiChecks.resAria.includes('予約'), 'reservation aria-label should include 予約')
+    assert.equal(uiChecks.afterJumpHasFarRes, true, 'far-day reservation should appear after picking date')
+    assert.equal(uiChecks.afterJumpDateLabel, farDayShort, `date label should jump to ${farDayShort}`)
+    assert.equal(uiChecks.nowLineVisible, true, 'clicking 今 should return to current window')
+
+    // relay_unavailable と unreachable の両方が「デバイスに接続できません」になり「中継役」が出ないこと
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        const origFetch = window.fetch.bind(window)
+        window.fetch = async (input, init) => {
+          const url = typeof input === 'string' ? input : input?.url || ''
+          const res = await origFetch(input, init)
+          if (url.includes('/api/v1/overview')) {
+            const data = await res.json()
+            if (data.devices?.[0]) {
+              data.devices[0].device.health_status = 'down'
+              data.devices[0].device.health_error_kind = 'relay_unavailable'
+            }
+            if (data.devices?.[1]) {
+              data.devices[1].device.health_status = 'down'
+              data.devices[1].device.health_error_kind = 'unreachable'
+            }
+            return new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } })
+          }
+          return res
+        }
+      })()`,
+    })
+    await cdp.send('Page.navigate', { url: baseUrl })
+    await waitForSelector(cdp, '.df-tl-scroll')
+    await sleep(400)
+    const healthCheck = await evalJS(
+      cdp,
+      `(() => {
+        const texts = [...document.querySelectorAll('.df-tl-device-status')].map(el => el.textContent?.trim())
+        return {
+          texts,
+          bodyHasRelay: document.body.innerText.includes('中継役'),
+        }
+      })()`,
+    )
+    assert.equal(healthCheck.bodyHasRelay, false, 'relay_unavailable must not render 中継役')
+    assert.equal(
+      healthCheck.texts.filter((t) => t === 'デバイスに接続できません').length,
+      2,
+      `both relay_unavailable and unreachable should render デバイスに接続できません, got: ${JSON.stringify(healthCheck.texts)}`,
     )
 
     assert.deepEqual(cdp.consoleErrors, [], `console errors found: ${cdp.consoleErrors.join('; ')}`)

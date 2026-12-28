@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Alert, Button, Modal, Segmented, SelectField, Stack, TextField } from '@nuage/ui'
 import { formatApiError } from '../api'
-import { classifyLeaseOverlap, formatShortDateTime } from '../timeline'
+import {
+  classifyLeaseOverlap,
+  formatShortDateTime,
+  joinLocalDateTime,
+  splitLocalDateTime,
+} from '../timeline'
 import type { CreateReservationInput, DeviceView } from '../types'
 import { formatDeviceOptionLabel, resolveReservationModalTarget } from '../utils'
 
@@ -89,9 +94,9 @@ export function ReservationModal({
     let hasError = false
     if (!deviceId) {
       if (devices.length > 1) {
-        setDeviceError('予約する台を選択してください。')
+        setDeviceError('予約するデバイスを選択してください。')
       } else {
-        setError('予約する台を選択してください。')
+        setError('予約するデバイスを選択してください。')
       }
       hasError = true
     }
@@ -160,6 +165,16 @@ export function ReservationModal({
     return classifyLeaseOverlap(selectedView, startMs, endMs, nowMs)
   }, [selectedView, startsAt, endsAt, mode])
   const isImmediatePreempt = leaseOverlap?.kind === 'immediate'
+
+  const startParts = splitLocalDateTime(startsAt)
+  const endParts = splitLocalDateTime(endsAt)
+  const openPickerSafe = (el: HTMLInputElement) => {
+    try {
+      el.showPicker?.()
+    } catch {
+      // showPicker 非対応または制限環境ではブラウザ既定動作に任せる
+    }
+  }
 
   return (
     <Modal
@@ -247,19 +262,37 @@ export function ReservationModal({
         />
 
         <div className="nui-field" data-invalid={startsAtError ? 'true' : undefined}>
-          <label className="nui-field-label" htmlFor="res-start">
+          <label className="nui-field-label" htmlFor="res-start-date">
             開始時刻
           </label>
-          <input
-            id="res-start"
-            type="datetime-local"
-            className="nui-input df-native-input df-tabular"
-            value={startsAt}
-            onChange={(e) => {
-              setStartsAt(e.target.value)
-              if (startsAtError) setStartsAtError(null)
-            }}
-          />
+          <div className="df-datetime-row">
+            <input
+              id="res-start-date"
+              type="date"
+              aria-label="開始日"
+              className="nui-input df-native-input df-date-input df-tabular"
+              value={startParts.date}
+              onClick={(e) => openPickerSafe(e.currentTarget)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') openPickerSafe(e.currentTarget)
+              }}
+              onChange={(e) => {
+                setStartsAt(joinLocalDateTime(e.target.value, startParts.time))
+                if (startsAtError) setStartsAtError(null)
+              }}
+            />
+            <input
+              id="res-start-time"
+              type="time"
+              aria-label="開始時刻"
+              className="nui-input df-native-input df-time-input df-tabular"
+              value={startParts.time}
+              onChange={(e) => {
+                setStartsAt(joinLocalDateTime(startParts.date, e.target.value))
+                if (startsAtError) setStartsAtError(null)
+              }}
+            />
+          </div>
           {startsAtError && (
             <span className="nui-field-error" role="alert">
               {startsAtError}
@@ -269,19 +302,37 @@ export function ReservationModal({
 
         {mode === 'window' && (
           <div className="nui-field" data-invalid={endsAtError ? 'true' : undefined}>
-            <label className="nui-field-label" htmlFor="res-end">
+            <label className="nui-field-label" htmlFor="res-end-date">
               終了時刻
             </label>
-            <input
-              id="res-end"
-              type="datetime-local"
-              className="nui-input df-native-input df-tabular"
-              value={endsAt}
-              onChange={(e) => {
-                setEndsAt(e.target.value)
-                if (endsAtError) setEndsAtError(null)
-              }}
-            />
+            <div className="df-datetime-row">
+              <input
+                id="res-end-date"
+                type="date"
+                aria-label="終了日"
+                className="nui-input df-native-input df-date-input df-tabular"
+                value={endParts.date}
+                onClick={(e) => openPickerSafe(e.currentTarget)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') openPickerSafe(e.currentTarget)
+                }}
+                onChange={(e) => {
+                  setEndsAt(joinLocalDateTime(e.target.value, endParts.time))
+                  if (endsAtError) setEndsAtError(null)
+                }}
+              />
+              <input
+                id="res-end-time"
+                type="time"
+                aria-label="終了時刻"
+                className="nui-input df-native-input df-time-input df-tabular"
+                value={endParts.time}
+                onChange={(e) => {
+                  setEndsAt(joinLocalDateTime(endParts.date, e.target.value))
+                  if (endsAtError) setEndsAtError(null)
+                }}
+              />
+            </div>
             {endsAtError && (
               <span className="nui-field-error" role="alert">
                 {endsAtError}

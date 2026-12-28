@@ -2,22 +2,9 @@ import { CheckCircle2, PauseCircle, Pencil, PlayCircle, Trash2 } from 'lucide-re
 import { Alert, Button, IconButton, Modal, Stack } from '@nuage/ui'
 import { formatUiMessage } from '../api'
 import type { DeviceView } from '../types'
-import { formatDeviceHeading } from '../utils'
+import { formatDeviceHeading, healthErrorLabel } from '../utils'
 
-export function healthErrorLabel(kind: string): string {
-  switch (kind) {
-    case 'dns_not_found':
-      return '名前が引けません'
-    case 'relay_unavailable':
-      return '中継役に接続できません'
-    case 'policy_denied':
-      return '許可範囲外です'
-    case 'unreachable':
-      return '接続できません'
-    default:
-      return '状態未確認'
-  }
-}
+export { healthErrorLabel }
 
 interface DeviceDetailModalProps {
   view: DeviceView | null
