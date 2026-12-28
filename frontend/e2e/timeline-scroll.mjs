@@ -818,7 +818,7 @@ async function main() {
       `duration between start and end should be preserved after date shift: expected ${shiftEndAndJumpCheck.beforeDiffMs}ms, got ${shiftEndAndJumpCheck.afterDiffMs}ms (endDate=${shiftEndAndJumpCheck.endDateAfterShift})`,
     )
 
-    // 予約画面の開始日を実際のキー入力で '2' -> '2027' と打ち、終了日が消えず期間が保たれること
+    // 予約画面の開始日を実際のキー入力で直前の年+1の先頭桁 -> 残りの桁と打ち、終了日が消えず期間が保たれること
     const resBeforeTyping = await evalJS(
       cdp,
       `(() => {
@@ -827,13 +827,18 @@ async function main() {
         const eD = document.querySelector('#res-end-date')
         const eT = document.querySelector('#res-end-time')
         return {
+          startDate: sD.value,
           endDate: eD.value,
           diffMs: new Date(eD.value + 'T' + eT.value).getTime() - new Date(sD.value + 'T' + sT.value).getTime(),
         }
       })()`,
     )
+    const beforeYear = Number(resBeforeTyping.startDate.slice(0, 4))
+    const targetYear = String(beforeYear + 1)
+    const targetYearFirst = targetYear[0]
+    const targetYearRest = targetYear.slice(1)
     await focusDateSegment('#res-start-date', 'year')
-    await typeDigits('2')
+    await typeDigits(targetYearFirst)
     const resDuringTyping = await evalJS(
       cdp,
       `document.querySelector('#res-end-date')?.value`,
@@ -841,9 +846,9 @@ async function main() {
     assert.equal(
       resDuringTyping,
       resBeforeTyping.endDate,
-      `#res-end-date must not be cleared while typing partial year '2', got '${resDuringTyping}'`,
+      `#res-end-date must not be cleared while typing partial year '${targetYearFirst}', got '${resDuringTyping}'`,
     )
-    await typeDigits('027')
+    await typeDigits(targetYearRest)
     await sleep(100)
     const resAfterTyping = await evalJS(
       cdp,
@@ -859,11 +864,16 @@ async function main() {
         }
       })()`,
     )
-    assert.ok(
-      resAfterTyping.startDate.startsWith('2027-'),
-      `start date year should be 2027, got ${resAfterTyping.startDate}`,
+    assert.notEqual(
+      resAfterTyping.startDate.slice(0, 4),
+      resBeforeTyping.startDate.slice(0, 4),
+      `start date year should change from ${resBeforeTyping.startDate.slice(0, 4)}`,
     )
-    assert.ok(resAfterTyping.endDate.length > 0, '#res-end-date must not be empty after typing 2027')
+    assert.ok(
+      resAfterTyping.startDate.startsWith(`${targetYear}-`),
+      `start date year should be ${targetYear}, got ${resAfterTyping.startDate}`,
+    )
+    assert.ok(resAfterTyping.endDate.length > 0, '#res-end-date must not be empty after typing target year')
     assert.equal(
       resAfterTyping.diffMs,
       resBeforeTyping.diffMs,
@@ -932,6 +942,151 @@ async function main() {
       true,
       'booking 5 days ahead should shift the board window so the new band is visible',
     )
+
+    // 要件 1: 「返すまで」で開始日を過去にすると入力時点でエラーが出て送信できず、既定の開始（今から）はエラーにならないこと
+    const pastUntilReleasedCheck = await evalJS(
+      cdp,
+      `(async () => {
+        const row = document.querySelectorAll('.df-tl-row')[3]
+        const slot = row.querySelector('.df-tl-slot:not([disabled])')
+        slot.focus({ preventScroll: true })
+        slot.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+        await new Promise(r => setTimeout(r, 200))
+        const setVal = (el, v) => {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+          setter.call(el, v)
+          el.dispatchEvent(new Event('input', { bubbles: true }))
+          el.dispatchEvent(new Event('change', { bubbles: true }))
+        }
+        const nameInput = document.querySelector('[role="dialog"] input[type="text"], [role="dialog"] input:not([type])')
+        setVal(nameInput, 'e2e-past-until')
+        const untilBtn = [...document.querySelectorAll('[role="dialog"] button')].find(b => b.textContent?.trim() === '返すまで')
+        untilBtn.click()
+        await new Promise(r => setTimeout(r, 100))
+        const errInitial = [...(document.querySelectorAll('[role="dialog"] .nui-field-error'))].map(e => e.textContent?.trim()).join(' ')
+        const prevYearDate = '${new Date().getFullYear() - 1}-01-05'
+        setVal(document.querySelector('#res-start-date'), prevYearDate)
+        await new Promise(r => setTimeout(r, 100))
+        const errBeforeSubmit = [...(document.querySelectorAll('[role="dialog"] .nui-field-error'))].map(e => e.textContent?.trim()).join(' ')
+        let postReservationCount = 0
+        const origFetch = window.fetch.bind(window)
+        window.fetch = async (input, init) => {
+          const url = typeof input === 'string' ? input : input?.url || ''
+          const method = (init?.method || 'GET').toUpperCase()
+          if (method === 'POST' && url.includes('/api/v1/reservations')) {
+            postReservationCount += 1
+          }
+          return origFetch(input, init)
+        }
+        let result
+        try {
+          const submitBtn = [...document.querySelectorAll('[role="dialog"] .nui-modal-footer button')].find(b => b.textContent.includes('予約する'))
+          submitBtn.click()
+          await new Promise(r => setTimeout(r, 500))
+          const dialogStillOpen = Boolean(document.querySelector('[role="dialog"]'))
+          const overviewRes = await origFetch('/api/v1/overview')
+          const overview = await overviewRes.json()
+          const createdCount = (overview.devices || [])
+            .flatMap(d => d.reservations || [])
+            .filter(r => r.reserved_by === 'e2e-past-until').length
+          const windowBtn = [...document.querySelectorAll('[role="dialog"] button')].find(b => b.textContent?.trim() === '時間帯')
+          windowBtn?.click()
+          await new Promise(r => setTimeout(r, 100))
+          const errAfterSwitchToWindow = [...(document.querySelectorAll('[role="dialog"] .nui-field-error'))].map(e => e.textContent?.trim()).join(' ')
+          result = { errInitial, errBeforeSubmit, dialogStillOpen, postReservationCount, createdCount, errAfterSwitchToWindow }
+        } finally {
+          window.fetch = origFetch
+        }
+        return result
+      })()`,
+    )
+    assert.equal(
+      pastUntilReleasedCheck.errInitial,
+      '',
+      `default start time in until_released mode should have no error, got: ${pastUntilReleasedCheck.errInitial}`,
+    )
+    assert.ok(
+      pastUntilReleasedCheck.errBeforeSubmit.includes('開始時刻に過去の日時は設定できません。'),
+      `expected past start error immediately on input, got: ${pastUntilReleasedCheck.errBeforeSubmit}`,
+    )
+    assert.equal(
+      pastUntilReleasedCheck.dialogStillOpen,
+      true,
+      'submitting past start date in until_released mode must keep dialog open',
+    )
+    assert.equal(
+      pastUntilReleasedCheck.postReservationCount,
+      0,
+      'submitting past start date in until_released mode must not call POST /api/v1/reservations',
+    )
+    assert.equal(
+      pastUntilReleasedCheck.createdCount,
+      0,
+      'submitting past start date in until_released mode must not create a reservation',
+    )
+    assert.equal(
+      pastUntilReleasedCheck.errAfterSwitchToWindow,
+      '',
+      `past start error should clear after switching to window mode, got: ${pastUntilReleasedCheck.errAfterSwitchToWindow}`,
+    )
+    await closeModalWithEscape(cdp)
+
+    // 要件 2: 使用中デバイスで開始日の年を打っている間（1900 未満の途中値）、切断警告と赤いボタンが出ないこと
+    for (const vp of [
+      { label: 'PC', width: 1280, height: 800, mobile: false, hasTouch: false },
+      { label: '390px', width: 390, height: 844, mobile: true, hasTouch: true },
+    ]) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: vp.width,
+        height: vp.height,
+        deviceScaleFactor: vp.mobile ? 2 : 1,
+        mobile: vp.mobile,
+        hasTouch: vp.hasTouch,
+      })
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: vp.hasTouch })
+      await sleep(150)
+      await evalJS(
+        cdp,
+        `(async () => {
+          document.querySelector('.df-now-btn')?.click()
+          await new Promise(r => setTimeout(r, 250))
+          const leaseBand = document.querySelector('.df-tl-band-lease')
+          if (!leaseBand) throw new Error('active lease band not found after returning to now')
+          const row = leaseBand.closest('.df-tl-row')
+          const slot = row?.querySelector('.df-tl-slot:not([disabled])')
+          if (!slot) throw new Error('no selectable slot found on leased device row')
+          slot.focus({ preventScroll: true })
+          slot.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+        })()`,
+      )
+      await waitForSelector(cdp, '#res-start-date')
+      await focusDateSegment('#res-start-date', 'year')
+      for (const digit of ['2', '0', '2']) {
+        await typeDigits(digit)
+        await sleep(60)
+        const duringWarn = await evalJS(
+          cdp,
+          `(() => {
+            const dialog = document.querySelector('[role="dialog"]')
+            const text = dialog?.innerText || ''
+            const hasWarn = text.includes('切断され、要確認になります')
+            const hasDangerBtn = [...(dialog?.querySelectorAll('.nui-modal-footer button') || [])].some(b => b.textContent?.includes('切断して予約する'))
+            return { hasWarn, hasDangerBtn, val: document.querySelector('#res-start-date')?.value }
+          })()`,
+        )
+        assert.equal(
+          duringWarn.hasWarn,
+          false,
+          `[${vp.label}] partial year input (${duringWarn.val}) must not show disconnect warning`,
+        )
+        assert.equal(
+          duringWarn.hasDangerBtn,
+          false,
+          `[${vp.label}] partial year input (${duringWarn.val}) must not show danger button`,
+        )
+      }
+      await closeModalWithEscape(cdp)
+    }
 
     // dns_not_found / policy_denied / relay_unavailable / unreachable がすべて「デバイスに接続できません」になり「中継役」が出ないこと
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', {

@@ -4,7 +4,9 @@ import { formatApiError } from '../api'
 import {
   classifyLeaseOverlap,
   formatShortDateTime,
+  isStartTooFarInPast,
   joinLocalDateTime,
+  parseValidLocalDateTimeMs,
   splitLocalDateTime,
 } from '../timeline'
 import type { CreateReservationInput, DeviceView } from '../types'
@@ -107,45 +109,33 @@ export function ReservationModal({
       setReservedByError('予約者名を入力してください。')
       hasError = true
     }
-    const startDate = new Date(startsAt)
-    const startYearMatch = /^(\d+)-/.exec(startsAt)
-    const startYear = startYearMatch ? Number(startYearMatch[1]) : NaN
-    if (
-      Number.isNaN(startDate.getTime()) ||
-      !Number.isFinite(startYear) ||
-      startYear < 1900 ||
-      startYear > 9999
-    ) {
+    const startMs = parseValidLocalDateTimeMs(startsAt)
+    if (startMs === null) {
       setStartsAtError('開始時刻が正しくありません。')
       hasError = true
+    } else if (mode === 'until_released' && isStartTooFarInPast(startMs, Date.now())) {
+      setStartsAtError('開始時刻に過去の日時は設定できません。')
+      hasError = true
     }
-    let endDate: Date | null = null
+    let endMs: number | null = null
     if (mode === 'window') {
-      endDate = new Date(endsAt)
-      const endYearMatch = /^(\d+)-/.exec(endsAt)
-      const endYear = endYearMatch ? Number(endYearMatch[1]) : NaN
-      if (
-        Number.isNaN(endDate.getTime()) ||
-        !Number.isFinite(endYear) ||
-        endYear < 1900 ||
-        endYear > 9999 ||
-        (!Number.isNaN(startDate.getTime()) && endDate <= startDate)
-      ) {
+      endMs = parseValidLocalDateTimeMs(endsAt)
+      if (endMs === null || (startMs !== null && endMs <= startMs)) {
         setEndsAtError('終了時刻は開始時刻より後に設定してください。')
         hasError = true
       }
     }
-    if (hasError) return
+    if (hasError || startMs === null) return
 
     const payload: CreateReservationInput = {
       device_id: deviceId,
       reserved_by: reservedBy.trim(),
       note: note.trim(),
       mode,
-      starts_at: startDate.toISOString(),
+      starts_at: new Date(startMs).toISOString(),
     }
-    if (mode === 'window' && endDate) {
-      payload.ends_at = endDate.toISOString()
+    if (mode === 'window' && endMs !== null) {
+      payload.ends_at = new Date(endMs).toISOString()
     }
 
     setSaving(true)
@@ -171,17 +161,34 @@ export function ReservationModal({
     [devices, deviceId],
   )
 
-  const leaseOverlap = useMemo(() => {
-    const startMs = new Date(startsAt).getTime()
-    if (!Number.isFinite(startMs)) return null
+  const { pastStartError, leaseOverlap } = useMemo(() => {
+    const startMs = parseValidLocalDateTimeMs(startsAt)
+    if (startMs === null) {
+      return { pastStartError: null, leaseOverlap: null }
+    }
     const nowMs = Date.now()
     if (mode === 'until_released') {
-      return classifyLeaseOverlap(selectedView, startMs, null, nowMs)
+      if (isStartTooFarInPast(startMs, nowMs)) {
+        return {
+          pastStartError: '開始時刻に過去の日時は設定できません。',
+          leaseOverlap: null,
+        }
+      }
+      return {
+        pastStartError: null,
+        leaseOverlap: classifyLeaseOverlap(selectedView, startMs, null, nowMs),
+      }
     }
-    const endMs = new Date(endsAt).getTime()
-    if (!Number.isFinite(endMs) || endMs <= startMs) return null
-    return classifyLeaseOverlap(selectedView, startMs, endMs, nowMs)
+    const endMs = parseValidLocalDateTimeMs(endsAt)
+    if (endMs === null || endMs <= startMs) {
+      return { pastStartError: null, leaseOverlap: null }
+    }
+    return {
+      pastStartError: null,
+      leaseOverlap: classifyLeaseOverlap(selectedView, startMs, endMs, nowMs),
+    }
   }, [selectedView, startsAt, endsAt, mode])
+  const displayedStartsAtError = startsAtError ?? pastStartError
   const isImmediatePreempt = leaseOverlap?.kind === 'immediate'
 
   const startParts = splitLocalDateTime(startsAt)
@@ -271,6 +278,7 @@ export function ReservationModal({
           value={mode}
           onChange={(next) => {
             setMode(next)
+            setStartsAtError(null)
             setEndsAtError(null)
           }}
           options={[
@@ -279,7 +287,7 @@ export function ReservationModal({
           ]}
         />
 
-        <div className="nui-field" data-invalid={startsAtError ? 'true' : undefined}>
+        <div className="nui-field" data-invalid={displayedStartsAtError ? 'true' : undefined}>
           <label className="nui-field-label" htmlFor="res-start-date">
             開始時刻
           </label>
@@ -300,13 +308,8 @@ export function ReservationModal({
                 const nextStartsAt = joinLocalDateTime(nextDate, startParts.time)
                 setStartsAt(nextStartsAt)
                 if (startsAtError) setStartsAtError(null)
-                const yearMatch = /^(\d{4,})-/.exec(nextDate)
-                const year = yearMatch ? Number(yearMatch[1]) : NaN
-                if (!Number.isFinite(year) || year < 1900 || year > 9999) {
-                  return
-                }
-                const nextStartMs = new Date(nextStartsAt).getTime()
-                if (!Number.isFinite(nextStartMs)) {
+                const nextStartMs = parseValidLocalDateTimeMs(nextStartsAt)
+                if (nextStartMs === null) {
                   return
                 }
                 const prevStartMs = lastValidStartMsRef.current
@@ -332,20 +335,16 @@ export function ReservationModal({
                 const nextStartsAt = joinLocalDateTime(startParts.date, e.target.value)
                 setStartsAt(nextStartsAt)
                 if (startsAtError) setStartsAtError(null)
-                const yearMatch = /^(\d{4,})-/.exec(startParts.date)
-                const year = yearMatch ? Number(yearMatch[1]) : NaN
-                if (Number.isFinite(year) && year >= 1900 && year <= 9999) {
-                  const nextStartMs = new Date(nextStartsAt).getTime()
-                  if (Number.isFinite(nextStartMs)) {
-                    lastValidStartMsRef.current = nextStartMs
-                  }
+                const nextStartMs = parseValidLocalDateTimeMs(nextStartsAt)
+                if (nextStartMs !== null) {
+                  lastValidStartMsRef.current = nextStartMs
                 }
               }}
             />
           </div>
-          {startsAtError && (
+          {displayedStartsAtError && (
             <span className="nui-field-error" role="alert">
-              {startsAtError}
+              {displayedStartsAtError}
             </span>
           )}
         </div>

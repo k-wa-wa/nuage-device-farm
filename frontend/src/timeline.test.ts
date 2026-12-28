@@ -20,12 +20,16 @@ import {
   isSlotOccupied,
   isSlotPast,
   isSlotSelectable,
+  isStartTooFarInPast,
+  isValidInputYear,
   joinLocalDateTime,
   MS_PER_HOUR,
   MS_PER_MINUTE,
   normalizeSlotRange,
   NOW_LEAD_HOURS,
   parseDateInputToWindowStart,
+  parseValidLocalDateTimeMs,
+  PAST_START_GRACE_MS,
   shouldFollowNowWindow,
   SLOT_MS,
   splitLocalDateTime,
@@ -423,5 +427,38 @@ describe('buildHourTicks / formatWindowRangeLabel', () => {
     assert.equal(ticks[2].dayLabel, '12/29')
     assert.equal(ticks[2].isMidnight, true)
     assert.equal(formatWindowRangeLabel(start, 4), '12月28日 – 12月29日')
+  })
+})
+
+describe('isValidInputYear / parseValidLocalDateTimeMs / isStartTooFarInPast', () => {
+  it('1900〜9999 の年だけを有効として扱う', () => {
+    assert.equal(isValidInputYear('1900-01-01'), true)
+    assert.equal(isValidInputYear('2027-01-05T12:00'), true)
+    assert.equal(isValidInputYear('9999-12-31T23:59'), true)
+    assert.equal(isValidInputYear('1899-12-31T23:59'), false)
+    assert.equal(isValidInputYear('0027-01-05T12:00'), false)
+    assert.equal(isValidInputYear('2-01-05T12:00'), false)
+    assert.equal(isValidInputYear('202-01-05T12:00'), false)
+    assert.equal(isValidInputYear('10000-01-01T00:00'), false)
+    assert.equal(isValidInputYear(''), false)
+    assert.equal(isValidInputYear('T12:00'), false)
+  })
+
+  it('年が範囲外または不正な日時には null を返す', () => {
+    const valid = parseValidLocalDateTimeMs('2027-01-05T12:30')
+    assert.equal(valid, new Date(2027, 0, 5, 12, 30).getTime())
+    assert.equal(parseValidLocalDateTimeMs('0027-01-05T12:30'), null)
+    assert.equal(parseValidLocalDateTimeMs('2-01-05T12:30'), null)
+    assert.equal(parseValidLocalDateTimeMs('2027-13-05T12:30'), null)
+    assert.equal(parseValidLocalDateTimeMs(''), null)
+  })
+
+  it('「返すまで」の過去判定は猶予内を許容し、猶予超の過去を拒否する', () => {
+    const now = new Date(2026, 11, 28, 12, 0, 0).getTime()
+    assert.equal(isStartTooFarInPast(now, now), false)
+    assert.equal(isStartTooFarInPast(now - PAST_START_GRACE_MS, now), false)
+    assert.equal(isStartTooFarInPast(now - PAST_START_GRACE_MS - 1, now), true)
+    assert.equal(isStartTooFarInPast(now - 60 * MS_PER_MINUTE, now), true)
+    assert.equal(isStartTooFarInPast(now + MS_PER_MINUTE, now), false)
   })
 })
