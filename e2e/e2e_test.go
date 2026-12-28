@@ -970,7 +970,7 @@ func TestEndToEnd_HalfCloseWhileDownlinkBackpressured(t *testing.T) {
 		IdleTTL: 60 * time.Minute,
 		Now:     nowFn,
 	})
-	apiSrv := httptest.NewServer(httpadapter.NewRouter(svc, "", httpadapter.WithWSKeepalive(50*time.Millisecond, 200*time.Millisecond)))
+	apiSrv := httptest.NewServer(httpadapter.NewRouter(svc, "", httpadapter.WithWSKeepalive(500*time.Millisecond, 2*time.Second)))
 	defer apiSrv.Close()
 
 	ctx := context.Background()
@@ -1008,7 +1008,7 @@ func TestEndToEnd_HalfCloseWhileDownlinkBackpressured(t *testing.T) {
 			bridgeDone <- aerr
 			return
 		}
-		bridgeDone <- cli.BridgeTCPAndWSWithPingInterval(ctx, srvConn, wsConn, 40*time.Millisecond)
+		bridgeDone <- cli.BridgeTCPAndWSWithPingInterval(ctx, srvConn, wsConn, 400*time.Millisecond)
 	}()
 
 	tcpClient, err := net.DialTCP("tcp4", nil, ln.Addr().(*net.TCPAddr))
@@ -1022,8 +1022,8 @@ func TestEndToEnd_HalfCloseWhileDownlinkBackpressured(t *testing.T) {
 	if err := tcpClient.CloseWrite(); err != nil {
 		t.Fatalf("CloseWrite failed: %v", err)
 	}
-	// 死活閾値 (200ms) を大きく超える間、読まずに待機する
-	time.Sleep(800 * time.Millisecond)
+	// 死活閾値 (2s) を大きく超える間、読まずに待機する
+	time.Sleep(3 * time.Second)
 
 	got, err := io.ReadAll(tcpClient)
 	if err != nil {

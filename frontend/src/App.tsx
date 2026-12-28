@@ -440,6 +440,7 @@ function DeviceFarmMain() {
                 className="df-date-btn-input"
                 aria-label="表示する日付を選択"
                 min={minDateValue}
+                max="9999-12-31"
                 value={draftDate ?? visibleDateValue}
                 onClick={(e) => {
                   dateTypingRef.current = false

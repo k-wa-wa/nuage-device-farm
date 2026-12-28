@@ -9,6 +9,7 @@ import {
   findInitialTabCell,
   findNextSelectableCell,
   formatClock,
+  formatDateInputValue,
   formatShortDateTime,
   isSlotPast,
   isSlotSelectable,
@@ -173,17 +174,27 @@ export function TimelineBoard({
     })
   }, [devices, windowStartMs, slotsCount, nowMs, initialTabCell])
 
-  const visibleDateValue = useMemo(
-    () => computeVisibleDateValue(windowStartMs, scrollLeft, pxPerHour),
-    [windowStartMs, scrollLeft, pxPerHour],
-  )
+  const nowInWindow = nowMs >= windowStartMs && nowMs <= windowEndMs
+  const nowX = nowInWindow ? timeToX(nowMs, windowStartMs, pxPerHour) : null
+
+  const visibleDateValue = useMemo(() => {
+    if (nowX !== null) {
+      const el = scrollRef.current
+      const labelWidth = cornerRef.current?.getBoundingClientRect().width ?? (compact ? 128 : 220)
+      const viewportWidth = el ? Math.max(0, el.clientWidth - labelWidth) : 0
+      if (viewportWidth > 0 && nowX >= scrollLeft && nowX <= scrollLeft + viewportWidth) {
+        return formatDateInputValue(nowMs)
+      }
+      if (viewportWidth === 0 && !userPanned) {
+        return formatDateInputValue(nowMs)
+      }
+    }
+    return computeVisibleDateValue(windowStartMs, scrollLeft, pxPerHour)
+  }, [nowX, nowMs, scrollLeft, compact, userPanned, windowStartMs, pxPerHour])
 
   useEffect(() => {
     onVisibleDateChange?.(visibleDateValue)
   }, [visibleDateValue, onVisibleDateChange])
-
-  const nowInWindow = nowMs >= windowStartMs && nowMs <= windowEndMs
-  const nowX = nowInWindow ? timeToX(nowMs, windowStartMs, pxPerHour) : null
 
   const getLabelColWidth = useCallback((): number => {
     const corner = cornerRef.current

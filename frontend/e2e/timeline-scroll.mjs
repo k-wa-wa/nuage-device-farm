@@ -602,6 +602,7 @@ async function main() {
         const nowBtn = document.querySelector('.df-now-btn')
         const topbar = document.querySelector('.df-topbar')
         const minAttr = input.getAttribute('min')
+        const maxAttr = input.getAttribute('max')
         let calls = 0
         const orig = input.showPicker
         input.showPicker = () => { calls++ }
@@ -611,6 +612,7 @@ async function main() {
         input.showPicker = orig
         return {
           minAttr,
+          maxAttr,
           calls,
           dateBtnHeight: dateBtn.getBoundingClientRect().height,
           nowBtnHeight: nowBtn.getBoundingClientRect().height,
@@ -619,9 +621,120 @@ async function main() {
       })()`,
     )
     assert.equal(pickerCheck.minAttr, todayValue, `date input min should be today (${todayValue})`)
+    assert.equal(pickerCheck.maxAttr, '9999-12-31', 'date input max should be 9999-12-31')
     assert.equal(pickerCheck.calls, 2, `showPicker should be called on click and Enter, got ${pickerCheck.calls}`)
     assert.equal(pickerCheck.dateBtnHeight, pickerCheck.nowBtnHeight, 'date button height should match 今 button height')
     assert.equal(pickerCheck.topbarOverflow, false, 'topbar should not overflow horizontally on 390px')
+
+    // 実際のキー入力 (CDP Input.dispatchKeyEvent) による上部の日付入力の検証
+    // - 途中の保持、Escape の取り消し、Enter での確定 (20270105 連続入力)、blur での確定、過去日の拒否
+    const typeDigits = async (text) => {
+      for (const ch of text) {
+        await cdp.send('Input.dispatchKeyEvent', {
+          type: 'keyDown',
+          key: ch,
+          text: ch,
+          unmodifiedText: ch,
+          code: `Digit${ch}`,
+          windowsVirtualKeyCode: ch.charCodeAt(0),
+        })
+        await cdp.send('Input.dispatchKeyEvent', {
+          type: 'keyUp',
+          key: ch,
+          code: `Digit${ch}`,
+          windowsVirtualKeyCode: ch.charCodeAt(0),
+        })
+        await sleep(30)
+      }
+    }
+    const pressKey = async (key, code, vk) => {
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyDown',
+        key,
+        code,
+        windowsVirtualKeyCode: vk,
+      })
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        key,
+        code,
+        windowsVirtualKeyCode: vk,
+      })
+      await sleep(50)
+    }
+    const isJA = await evalJS(cdp, `navigator.language.startsWith('ja')`)
+    const formatDateKeys = (yyyy, mm, dd) => (isJA ? `${yyyy}${mm}${dd}` : `${mm}${dd}${yyyy}`)
+    const focusDateSegment = async (selector, segment) => {
+      await evalJS(cdp, `document.querySelector(${JSON.stringify(selector)}).focus({ preventScroll: true })`)
+      await pressKey('ArrowLeft', 'ArrowLeft', 37)
+      await pressKey('ArrowLeft', 'ArrowLeft', 37)
+      await pressKey('ArrowLeft', 'ArrowLeft', 37)
+      if (segment === 'year' && !isJA) {
+        await pressKey('ArrowRight', 'ArrowRight', 39)
+        await pressKey('ArrowRight', 'ArrowRight', 39)
+      }
+      await sleep(50)
+    }
+    const getDateInputState = () =>
+      evalJS(cdp, `(() => ({
+        value: document.querySelector('.df-date-btn-input')?.value,
+        label: document.querySelector('.df-date-btn-label')?.textContent?.trim(),
+      }))()`)
+
+    const initialDateState = await getDateInputState()
+    // 1. 途中保持 + Escape 取り消し
+    await focusDateSegment('.df-date-btn-input', 'year')
+    await typeDigits('2')
+    const duringTyping = await getDateInputState()
+    assert.equal(
+      duringTyping.label,
+      initialDateState.label,
+      `date label should not jump during partial year typing (got ${duringTyping.label})`,
+    )
+    await pressKey('Escape', 'Escape', 27)
+    await sleep(100)
+    const afterEscape = await getDateInputState()
+    assert.equal(afterEscape.value, initialDateState.value, 'Escape should cancel partial date edit')
+
+    // 2. 2027-01-05 連続入力 + Enter 確定（ja では 20270105 の 4 桁で月へ進むこと）
+    await focusDateSegment('.df-date-btn-input', 'start')
+    await typeDigits(formatDateKeys('2027', '01', '05'))
+    await pressKey('Enter', 'Enter', 13)
+    await sleep(250)
+    const afterEnter2027 = await getDateInputState()
+    assert.equal(
+      afterEnter2027.value,
+      '2027-01-05',
+      `typing 2027-01-05 + Enter should move to 2027-01-05, got ${afterEnter2027.value}`,
+    )
+
+    // 3. blur 確定 (2027-01-08)
+    await focusDateSegment('.df-date-btn-input', 'start')
+    await typeDigits(formatDateKeys('2027', '01', '08'))
+    await evalJS(cdp, `document.querySelector('.df-date-btn-input').blur()`)
+    await sleep(250)
+    const afterBlur = await getDateInputState()
+    assert.equal(
+      afterBlur.value,
+      '2027-01-08',
+      `typing 2027-01-08 + blur should move to 2027-01-08, got ${afterBlur.value}`,
+    )
+
+    // 4. 過去日の拒否 (2020-01-01)
+    await focusDateSegment('.df-date-btn-input', 'start')
+    await typeDigits(formatDateKeys('2020', '01', '01'))
+    await pressKey('Enter', 'Enter', 13)
+    await sleep(250)
+    const afterPast = await getDateInputState()
+    assert.equal(
+      afterPast.value,
+      '2027-01-08',
+      `past date should be rejected and stay at 2027-01-08, got ${afterPast.value}`,
+    )
+
+    // 「今」で戻る
+    await evalJS(cdp, `document.querySelector('.df-now-btn').click()`)
+    await sleep(250)
 
     // 1440x900 で上部の範囲表示（.df-range-label）が無いこと
     await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false })
@@ -655,6 +768,15 @@ async function main() {
         slot.focus({ preventScroll: true })
         slot.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
         await new Promise(r => setTimeout(r, 250))
+        const startDateEl = document.querySelector('#res-start-date')
+        const startTimeEl = document.querySelector('#res-start-time')
+        const endDateEl = document.querySelector('#res-end-date')
+        const endTimeEl = document.querySelector('#res-end-time')
+        const startMax = startDateEl.getAttribute('max')
+        const endMax = endDateEl.getAttribute('max')
+        const beforeStartMs = new Date(startDateEl.value + 'T' + startTimeEl.value).getTime()
+        const beforeEndMs = new Date(endDateEl.value + 'T' + endTimeEl.value).getTime()
+        const beforeDiffMs = beforeEndMs - beforeStartMs
         const setVal = (el, v) => {
           const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
           setter.call(el, v)
@@ -663,9 +785,99 @@ async function main() {
         }
         const nameInput = document.querySelector('[role="dialog"] input[type="text"], [role="dialog"] input:not([type])')
         setVal(nameInput, 'e2e-5days')
+        setVal(startDateEl, ${JSON.stringify(fiveDaysLaterParts.date)})
+        await new Promise(r => setTimeout(r, 100))
+        const afterStartMs = new Date(startDateEl.value + 'T' + startTimeEl.value).getTime()
+        const afterEndMs = new Date(endDateEl.value + 'T' + endTimeEl.value).getTime()
+        const afterDiffMs = afterEndMs - afterStartMs
+        const endDateAfterShift = endDateEl.value
+        return {
+          startMax,
+          endMax,
+          beforeDiffMs,
+          afterDiffMs,
+          startDateAfterShift: startDateEl.value,
+          endDateAfterShift,
+        }
+      })()`,
+    )
+    assert.equal(shiftEndAndJumpCheck.startMax, '9999-12-31', '#res-start-date should have max=9999-12-31')
+    assert.equal(shiftEndAndJumpCheck.endMax, '9999-12-31', '#res-end-date should have max=9999-12-31')
+    assert.equal(
+      shiftEndAndJumpCheck.startDateAfterShift,
+      fiveDaysLaterParts.date,
+      `start date should be ${fiveDaysLaterParts.date}, got ${shiftEndAndJumpCheck.startDateAfterShift}`,
+    )
+    assert.equal(
+      shiftEndAndJumpCheck.afterDiffMs,
+      shiftEndAndJumpCheck.beforeDiffMs,
+      `duration between start and end should be preserved after date shift: expected ${shiftEndAndJumpCheck.beforeDiffMs}ms, got ${shiftEndAndJumpCheck.afterDiffMs}ms (endDate=${shiftEndAndJumpCheck.endDateAfterShift})`,
+    )
+
+    // 予約画面の開始日を実際のキー入力で '2' -> '2027' と打ち、終了日が消えず期間が保たれること
+    const resBeforeTyping = await evalJS(
+      cdp,
+      `(() => {
+        const sD = document.querySelector('#res-start-date')
+        const sT = document.querySelector('#res-start-time')
+        const eD = document.querySelector('#res-end-date')
+        const eT = document.querySelector('#res-end-time')
+        return {
+          endDate: eD.value,
+          diffMs: new Date(eD.value + 'T' + eT.value).getTime() - new Date(sD.value + 'T' + sT.value).getTime(),
+        }
+      })()`,
+    )
+    await focusDateSegment('#res-start-date', 'year')
+    await typeDigits('2')
+    const resDuringTyping = await evalJS(
+      cdp,
+      `document.querySelector('#res-end-date')?.value`,
+    )
+    assert.equal(
+      resDuringTyping,
+      resBeforeTyping.endDate,
+      `#res-end-date must not be cleared while typing partial year '2', got '${resDuringTyping}'`,
+    )
+    await typeDigits('027')
+    await sleep(100)
+    const resAfterTyping = await evalJS(
+      cdp,
+      `(() => {
+        const sD = document.querySelector('#res-start-date')
+        const sT = document.querySelector('#res-start-time')
+        const eD = document.querySelector('#res-end-date')
+        const eT = document.querySelector('#res-end-time')
+        return {
+          startDate: sD.value,
+          endDate: eD.value,
+          diffMs: new Date(eD.value + 'T' + eT.value).getTime() - new Date(sD.value + 'T' + sT.value).getTime(),
+        }
+      })()`,
+    )
+    assert.ok(
+      resAfterTyping.startDate.startsWith('2027-'),
+      `start date year should be 2027, got ${resAfterTyping.startDate}`,
+    )
+    assert.ok(resAfterTyping.endDate.length > 0, '#res-end-date must not be empty after typing 2027')
+    assert.equal(
+      resAfterTyping.diffMs,
+      resBeforeTyping.diffMs,
+      `duration must be preserved after keyboard year edit: expected ${resBeforeTyping.diffMs}ms, got ${resAfterTyping.diffMs}ms`,
+    )
+
+    // 再び 5 日後に戻して予約を送信し、表示窓がその日へ移ることを確認する
+    const jumpAfterSubmit = await evalJS(
+      cdp,
+      `(async () => {
+        const setVal = (el, v) => {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+          setter.call(el, v)
+          el.dispatchEvent(new Event('input', { bubbles: true }))
+          el.dispatchEvent(new Event('change', { bubbles: true }))
+        }
         setVal(document.querySelector('#res-start-date'), ${JSON.stringify(fiveDaysLaterParts.date)})
         await new Promise(r => setTimeout(r, 100))
-        const endDateAfterShift = document.querySelector('#res-end-date').value
         const submitBtn = [...document.querySelectorAll('[role="dialog"] .nui-modal-footer button')].find(b => b.textContent.includes('予約する'))
         submitBtn.click()
         const end = Date.now() + 8000
@@ -674,18 +886,12 @@ async function main() {
         }
         await new Promise(r => setTimeout(r, 300))
         return {
-          endDateAfterShift,
           hasBandInBoard: document.body.innerText.includes('e2e-5days'),
         }
       })()`,
     )
     assert.equal(
-      shiftEndAndJumpCheck.endDateAfterShift,
-      fiveDaysLaterParts.date,
-      `end date should follow start date shift: expected ${fiveDaysLaterParts.date}, got ${shiftEndAndJumpCheck.endDateAfterShift}`,
-    )
-    assert.equal(
-      shiftEndAndJumpCheck.hasBandInBoard,
+      jumpAfterSubmit.hasBandInBoard,
       true,
       'booking 5 days ahead should shift the board window so the new band is visible',
     )

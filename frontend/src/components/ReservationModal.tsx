@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Button, Modal, Segmented, SelectField, Stack, TextField } from '@nuage/ui'
 import { formatApiError } from '../api'
 import {
@@ -24,7 +24,8 @@ interface ReservationModalProps {
 
 function toLocalInputValue(d: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+  const year = String(d.getFullYear()).padStart(4, '0')
+  return `${year}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
 export function ReservationModal({
@@ -50,6 +51,7 @@ export function ReservationModal({
   const [reservedByError, setReservedByError] = useState<string | null>(null)
   const [startsAtError, setStartsAtError] = useState<string | null>(null)
   const [endsAtError, setEndsAtError] = useState<string | null>(null)
+  const lastValidStartMsRef = useRef<number | null>(null)
 
   useEffect(() => {
     if (!open) return
@@ -62,6 +64,7 @@ export function ReservationModal({
       defaultEndsAtMs !== undefined && Number.isFinite(defaultEndsAtMs) && defaultEndsAtMs > startMs
         ? defaultEndsAtMs
         : startMs + 60 * 60 * 1000
+    lastValidStartMsRef.current = startMs
     setDeviceId(defaultDeviceId || devices[0]?.device.id || '')
     setReservedBy('')
     setNote('')
@@ -271,21 +274,31 @@ export function ReservationModal({
               type="date"
               aria-label="開始日"
               className="nui-input df-native-input df-date-input df-tabular"
+              max="9999-12-31"
               value={startParts.date}
               onClick={(e) => openPickerSafe(e.currentTarget)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') openPickerSafe(e.currentTarget)
               }}
               onChange={(e) => {
-                const nextStartsAt = joinLocalDateTime(e.target.value, startParts.time)
+                const nextDate = e.target.value
+                const nextStartsAt = joinLocalDateTime(nextDate, startParts.time)
                 setStartsAt(nextStartsAt)
                 if (startsAtError) setStartsAtError(null)
-                const prevStartMs = new Date(startsAt).getTime()
+                const yearMatch = /^(\d{4,})-/.exec(nextDate)
+                const year = yearMatch ? Number(yearMatch[1]) : NaN
+                if (!Number.isFinite(year) || year < 1900 || year > 9999) {
+                  return
+                }
                 const nextStartMs = new Date(nextStartsAt).getTime()
+                if (!Number.isFinite(nextStartMs)) {
+                  return
+                }
+                const prevStartMs = lastValidStartMsRef.current
                 const prevEndMs = new Date(endsAt).getTime()
+                lastValidStartMsRef.current = nextStartMs
                 if (
-                  Number.isFinite(prevStartMs) &&
-                  Number.isFinite(nextStartMs) &&
+                  prevStartMs !== null &&
                   Number.isFinite(prevEndMs) &&
                   prevStartMs !== nextStartMs
                 ) {
@@ -301,8 +314,17 @@ export function ReservationModal({
               className="nui-input df-native-input df-time-input df-tabular"
               value={startParts.time}
               onChange={(e) => {
-                setStartsAt(joinLocalDateTime(startParts.date, e.target.value))
+                const nextStartsAt = joinLocalDateTime(startParts.date, e.target.value)
+                setStartsAt(nextStartsAt)
                 if (startsAtError) setStartsAtError(null)
+                const yearMatch = /^(\d{4,})-/.exec(startParts.date)
+                const year = yearMatch ? Number(yearMatch[1]) : NaN
+                if (Number.isFinite(year) && year >= 1900 && year <= 9999) {
+                  const nextStartMs = new Date(nextStartsAt).getTime()
+                  if (Number.isFinite(nextStartMs)) {
+                    lastValidStartMsRef.current = nextStartMs
+                  }
+                }
               }}
             />
           </div>
@@ -324,6 +346,7 @@ export function ReservationModal({
                 type="date"
                 aria-label="終了日"
                 className="nui-input df-native-input df-date-input df-tabular"
+                max="9999-12-31"
                 value={endParts.date}
                 onClick={(e) => openPickerSafe(e.currentTarget)}
                 onKeyDown={(e) => {
