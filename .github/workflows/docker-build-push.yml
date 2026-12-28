@@ -1,0 +1,38 @@
+name: Build and Push Docker Images
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "cmd/**"
+      - "internal/**"
+      - "migrations/**"
+      - "go.mod"
+      - "go.sum"
+      - "Dockerfile"
+      - "frontend/**"
+      - ".github/workflows/docker-build-push.yml"
+  pull_request:
+
+permissions:
+  contents: read
+  packages: write
+  pull-requests: write
+
+jobs:
+  docker-build-push:
+    name: Docker Build and Push (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: backend
+            context: .
+            image: ghcr.io/${{ github.repository }}-backend
+          - name: frontend
+            context: ./frontend
+            image: ghcr.io/${{ github.repository }}-frontend
+    uses: k-wa-wa/nuage-workspace/.github/workflows/docker-build-push.yml@master
+    with:
+      context: ${{ matrix.context }}
+      image: ${{ matrix.image }}
