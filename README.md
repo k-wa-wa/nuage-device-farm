@@ -57,7 +57,7 @@ go run ./cmd/devstack --listen 127.0.0.1:8080 --static ./frontend/dist
 
 ```bash
 export DEVICE_FARM_SERVER_URL=http://127.0.0.1:8080
-export DEVICE_FARM_JWT_FILE=/tmp/nuage-device-farm-dev/cli.jwt
+export DEVICE_FARM_JWT_FILE=<起動ログの CLI JWT のパス>
 
 go run ./cmd/dfarm list --json
 acq=$(go run ./cmd/dfarm acquire --app demo --branch feat/sample --tag demo --json)
