@@ -108,14 +108,29 @@ export function ReservationModal({
       hasError = true
     }
     const startDate = new Date(startsAt)
-    if (Number.isNaN(startDate.getTime())) {
+    const startYearMatch = /^(\d+)-/.exec(startsAt)
+    const startYear = startYearMatch ? Number(startYearMatch[1]) : NaN
+    if (
+      Number.isNaN(startDate.getTime()) ||
+      !Number.isFinite(startYear) ||
+      startYear < 1900 ||
+      startYear > 9999
+    ) {
       setStartsAtError('開始時刻が正しくありません。')
       hasError = true
     }
     let endDate: Date | null = null
     if (mode === 'window') {
       endDate = new Date(endsAt)
-      if (Number.isNaN(endDate.getTime()) || (!Number.isNaN(startDate.getTime()) && endDate <= startDate)) {
+      const endYearMatch = /^(\d+)-/.exec(endsAt)
+      const endYear = endYearMatch ? Number(endYearMatch[1]) : NaN
+      if (
+        Number.isNaN(endDate.getTime()) ||
+        !Number.isFinite(endYear) ||
+        endYear < 1900 ||
+        endYear > 9999 ||
+        (!Number.isNaN(startDate.getTime()) && endDate <= startDate)
+      ) {
         setEndsAtError('終了時刻は開始時刻より後に設定してください。')
         hasError = true
       }

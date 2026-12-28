@@ -696,28 +696,32 @@ async function main() {
     const afterEscape = await getDateInputState()
     assert.equal(afterEscape.value, initialDateState.value, 'Escape should cancel partial date edit')
 
-    // 2. 2027-01-05 連続入力 + Enter 確定（ja では 20270105 の 4 桁で月へ進むこと）
+    // 2. 実行日から 8 日後を連続入力 + Enter 確定（ja では YYYYMMDD の年 4 桁で月へ進むこと）
+    const enterTarget = toLocalDateAndTime(Date.now() + 8 * 24 * 3600 * 1000).date
+    const [enterY, enterM, enterD] = enterTarget.split('-')
     await focusDateSegment('.df-date-btn-input', 'start')
-    await typeDigits(formatDateKeys('2027', '01', '05'))
+    await typeDigits(formatDateKeys(enterY, enterM, enterD))
     await pressKey('Enter', 'Enter', 13)
     await sleep(250)
-    const afterEnter2027 = await getDateInputState()
+    const afterEnterFuture = await getDateInputState()
     assert.equal(
-      afterEnter2027.value,
-      '2027-01-05',
-      `typing 2027-01-05 + Enter should move to 2027-01-05, got ${afterEnter2027.value}`,
+      afterEnterFuture.value,
+      enterTarget,
+      `typing ${enterTarget} + Enter should move to ${enterTarget}, got ${afterEnterFuture.value}`,
     )
 
-    // 3. blur 確定 (2027-01-08)
+    // 3. blur 確定 (実行日から 11 日後)
+    const blurTarget = toLocalDateAndTime(Date.now() + 11 * 24 * 3600 * 1000).date
+    const [blurY, blurM, blurD] = blurTarget.split('-')
     await focusDateSegment('.df-date-btn-input', 'start')
-    await typeDigits(formatDateKeys('2027', '01', '08'))
+    await typeDigits(formatDateKeys(blurY, blurM, blurD))
     await evalJS(cdp, `document.querySelector('.df-date-btn-input').blur()`)
     await sleep(250)
     const afterBlur = await getDateInputState()
     assert.equal(
       afterBlur.value,
-      '2027-01-08',
-      `typing 2027-01-08 + blur should move to 2027-01-08, got ${afterBlur.value}`,
+      blurTarget,
+      `typing ${blurTarget} + blur should move to ${blurTarget}, got ${afterBlur.value}`,
     )
 
     // 4. 過去日の拒否 (2020-01-01)
@@ -728,8 +732,8 @@ async function main() {
     const afterPast = await getDateInputState()
     assert.equal(
       afterPast.value,
-      '2027-01-08',
-      `past date should be rejected and stay at 2027-01-08, got ${afterPast.value}`,
+      blurTarget,
+      `past date should be rejected and stay at ${blurTarget}, got ${afterPast.value}`,
     )
 
     // 「今」で戻る
@@ -864,6 +868,39 @@ async function main() {
       resAfterTyping.diffMs,
       resBeforeTyping.diffMs,
       `duration must be preserved after keyboard year edit: expected ${resBeforeTyping.diffMs}ms, got ${resAfterTyping.diffMs}ms`,
+    )
+
+    // 2 桁の年 (西暦 27 年) で送信しようとすると、開始欄のエラーになり送信されないこと
+    const twoDigitYearCheck = await evalJS(
+      cdp,
+      `(async () => {
+        const setVal = (el, v) => {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+          setter.call(el, v)
+          el.dispatchEvent(new Event('input', { bubbles: true }))
+          el.dispatchEvent(new Event('change', { bubbles: true }))
+        }
+        setVal(document.querySelector('#res-start-date'), '0027-01-05')
+        await new Promise(r => setTimeout(r, 80))
+        const submitBtn = [...document.querySelectorAll('[role="dialog"] .nui-modal-footer button')].find(b => b.textContent.includes('予約する'))
+        submitBtn.click()
+        await new Promise(r => setTimeout(r, 150))
+        const dialog = document.querySelector('[role="dialog"]')
+        const errText = [...(dialog?.querySelectorAll('.nui-field-error') || [])].map(e => e.textContent?.trim()).join(' ')
+        return {
+          dialogStillOpen: Boolean(dialog),
+          errText,
+        }
+      })()`,
+    )
+    assert.equal(
+      twoDigitYearCheck.dialogStillOpen,
+      true,
+      'submitting a 2-digit year (0027) must be rejected and keep modal open',
+    )
+    assert.ok(
+      twoDigitYearCheck.errText.includes('開始時刻が正しくありません。'),
+      `expected start time error for 2-digit year, got: ${twoDigitYearCheck.errText}`,
     )
 
     // 再び 5 日後に戻して予約を送信し、表示窓がその日へ移ることを確認する
