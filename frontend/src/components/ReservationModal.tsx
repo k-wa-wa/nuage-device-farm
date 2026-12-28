@@ -9,6 +9,8 @@ interface ReservationModalProps {
   devices: DeviceView[]
   suffixes?: string[]
   defaultDeviceId?: string
+  defaultStartsAtMs?: number
+  defaultEndsAtMs?: number
   lockDevice?: boolean
   onClose: () => void
   onSubmit: (input: CreateReservationInput) => Promise<void>
@@ -24,6 +26,8 @@ export function ReservationModal({
   devices,
   suffixes,
   defaultDeviceId,
+  defaultStartsAtMs,
+  defaultEndsAtMs,
   lockDevice = false,
   onClose,
   onSubmit,
@@ -43,14 +47,21 @@ export function ReservationModal({
 
   useEffect(() => {
     if (!open) return
-    const now = new Date()
-    const end = new Date(now.getTime() + 60 * 60 * 1000)
+    const nowMs = Date.now()
+    const startMs =
+      defaultStartsAtMs !== undefined && Number.isFinite(defaultStartsAtMs)
+        ? defaultStartsAtMs
+        : nowMs
+    const endMs =
+      defaultEndsAtMs !== undefined && Number.isFinite(defaultEndsAtMs) && defaultEndsAtMs > startMs
+        ? defaultEndsAtMs
+        : startMs + 60 * 60 * 1000
     setDeviceId(defaultDeviceId || devices[0]?.device.id || '')
     setReservedBy('')
     setNote('')
     setMode('window')
-    setStartsAt(toLocalInputValue(now))
-    setEndsAt(toLocalInputValue(end))
+    setStartsAt(toLocalInputValue(new Date(startMs)))
+    setEndsAt(toLocalInputValue(new Date(endMs)))
     setError(null)
     setDeviceError(null)
     setReservedByError(null)
@@ -58,7 +69,7 @@ export function ReservationModal({
     setEndsAtError(null)
     // 定期再取得で devices 配列が新しくなるたびにフォーム入力を消さない
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, defaultDeviceId])
+  }, [open, defaultDeviceId, defaultStartsAtMs, defaultEndsAtMs])
 
   useEffect(() => {
     if (!open || deviceId) return

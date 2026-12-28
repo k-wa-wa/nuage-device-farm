@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -117,7 +118,7 @@ func main() {
 		}
 	}()
 
-	// 3. 模擬 mDNS 応答サーバー (fake-pi-1.local, fake-pi-2.local を 127.0.0.1 で返す)
+	// 3. 模擬 mDNS 応答サーバー (vertfx-1/2/3/5.local を 127.0.0.1 で返す。vertfx-4.local は無応答)
 	mdnsConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
 	if err != nil {
 		logger.Error("模擬 mDNS 待ち受け失敗", "err", err)
@@ -126,8 +127,10 @@ func main() {
 	defer mdnsConn.Close()
 	mdnsPort := mdnsConn.LocalAddr().(*net.UDPAddr).Port
 	go serveFakeMDNS(mdnsConn, map[string]net.IP{
-		"fake-pi-1.local": net.ParseIP("127.0.0.1").To4(),
-		"fake-pi-2.local": net.ParseIP("127.0.0.1").To4(),
+		"vertfx-1.local": net.ParseIP("127.0.0.1").To4(),
+		"vertfx-2.local": net.ParseIP("127.0.0.1").To4(),
+		"vertfx-3.local": net.ParseIP("127.0.0.1").To4(),
+		"vertfx-5.local": net.ParseIP("127.0.0.1").To4(),
 	})
 
 	// 4. 手元専用ポリシー（127.0.0.1/32 と擬似ポートのみ）
@@ -177,20 +180,122 @@ func main() {
 		IdleTTL: 60 * time.Minute,
 	})
 
-	// 初期サンプル台を 2 台登録（1 台は正常、1 台は名前解決不可にして状態違いを確認しやすくする）
-	_, _ = svc.CreateDevice(ctx, usecase.DeviceInput{
-		Name:       "fake-pi-1",
-		Hostname:   "fake-pi-1.local",
+	// 初期デモデータ: 台 4 つ・使用中・予約（時間帯 / 返すまで）・要確認・落ちた台・順番待ちを一度に見えるようにする。
+	now := time.Now().Truncate(time.Minute)
+	demoHash := func(seed string) []byte {
+		h := sha256.Sum256([]byte(seed))
+		return h[:]
+	}
+	dev1, err := svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name:       "vertfx-1",
+		Hostname:   "vertfx-1.local",
 		DeviceType: "raspberry-pi-5",
-		Tags:       []string{"vertfx-pi", "demo"},
+		Tags:       []string{"vertfx-pi", "perf"},
 		Network:    "lan",
 	})
-	_, _ = svc.CreateDevice(ctx, usecase.DeviceInput{
-		Name:       "offline-pi",
-		Hostname:   "missing-pi.local",
+	if err == nil {
+		// vertfx-1 だけ登録済みの時点で借り、同じ vertfx-pi タグを持つ 4 台すべてが非空きになる構成にする。
+		_, _ = store.LeaseRepo().TryAcquire(ctx, usecase.AcquireTxInput{
+			LeaseID:        "demo-lease-1",
+			App:            "vertfx",
+			Branch:         "feat/looper",
+			RequestedTags:  []string{"vertfx-pi"},
+			CallerSPIFFEID: "spiffe://nuage/host/atelier/device-farm",
+			RequestID:      "demo-req-1",
+			SecretHash:     demoHash("demo-lease-secret-1"),
+			Now:            now.Add(-45 * time.Minute),
+			IdleTTL:        90 * time.Minute,
+		})
+	}
+	dev2, _ := svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name:       "vertfx-2",
+		Hostname:   "vertfx-2.local",
+		DeviceType: "raspberry-pi-5",
+		Tags:       []string{"vertfx-pi", "main"},
+		Network:    "lan",
+	})
+	dev3, _ := svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name:       "vertfx-3",
+		Hostname:   "vertfx-3.local",
 		DeviceType: "raspberry-pi-5",
 		Tags:       []string{"vertfx-pi"},
 		Network:    "lan",
+	})
+	_, _ = svc.CreateDevice(ctx, usecase.DeviceInput{
+		Name:       "vertfx-4",
+		Hostname:   "vertfx-4.local",
+		DeviceType: "raspberry-pi-5",
+		Tags:       []string{"vertfx-pi"},
+		Network:    "lan",
+	})
+
+	// 1 台目に将来の時間帯予約
+	if dev1.ID != "" {
+		r1End := now.Add(4 * time.Hour)
+		_, _ = store.ReservationRepo().Create(ctx, domain.Reservation{
+			ID:         "demo-res-1",
+			DeviceID:   dev1.ID,
+			ReservedBy: "sato",
+			Note:       "ファーム検証",
+			Mode:       domain.ReservationWindow,
+			StartsAt:   now.Add(2 * time.Hour),
+			EndsAt:     &r1End,
+			CreatedAt:  now.Add(-20 * time.Minute),
+		})
+	}
+	// 2 台目に「返すまで」の予約
+	if dev2.ID != "" {
+		_, _ = store.ReservationRepo().Create(ctx, domain.Reservation{
+			ID:         "demo-res-2",
+			DeviceID:   dev2.ID,
+			ReservedBy: "k-wa-wa",
+			Note:       "普段使い",
+			Mode:       domain.ReservationUntilReleased,
+			StartsAt:   now.Add(-30 * time.Minute),
+			CreatedAt:  now.Add(-30 * time.Minute),
+		})
+	}
+	// 3 台目を要確認＋将来の時間帯予約にする
+	if dev3.ID != "" {
+		_, _ = store.SetNeedsAttention(ctx, dev3.ID, true, "返却されずにタイムアウト失効したため確認が必要", now.Add(-15*time.Minute))
+		r3End := now.Add(7 * time.Hour)
+		_, _ = store.ReservationRepo().Create(ctx, domain.Reservation{
+			ID:         "demo-res-3",
+			DeviceID:   dev3.ID,
+			ReservedBy: "tanaka",
+			Note:       "音質回帰",
+			Mode:       domain.ReservationWindow,
+			StartsAt:   now.Add(5 * time.Hour),
+			EndsAt:     &r3End,
+			CreatedAt:  now.Add(-10 * time.Minute),
+		})
+	}
+	// 順番待ち 2 件
+	_, _, _ = store.LeaseRepo().Enqueue(ctx, domain.QueueEntry{
+		ID:              "demo-queue-1",
+		App:             "vertfx",
+		Branch:          "fix/usb-audio",
+		RequestedTags:   []string{"vertfx-pi"},
+		CallerSPIFFEID:  "spiffe://nuage/host/atelier/device-farm",
+		RequestID:       "demo-qreq-1",
+		QueueSecretHash: demoHash("demo-qsecret-1"),
+		Status:          domain.QueueWaiting,
+		HeartbeatAt:     now,
+		CreatedAt:       now.Add(-12 * time.Minute),
+		UpdatedAt:       now,
+	})
+	_, _, _ = store.LeaseRepo().Enqueue(ctx, domain.QueueEntry{
+		ID:              "demo-queue-2",
+		App:             "vertfx",
+		Branch:          "feat/eq-preset",
+		RequestedTags:   []string{"vertfx-pi"},
+		CallerSPIFFEID:  "spiffe://nuage/host/atelier/device-farm",
+		RequestID:       "demo-qreq-2",
+		QueueSecretHash: demoHash("demo-qsecret-2"),
+		Status:          domain.QueueWaiting,
+		HeartbeatAt:     now,
+		CreatedAt:       now.Add(-4 * time.Minute),
+		UpdatedAt:       now,
 	})
 
 	worker := batch.NewWorker(svc, 30*time.Second, 2*time.Second, logger)
@@ -201,7 +306,7 @@ func main() {
 
 	fmt.Printf("手元デモ環境が起動した:\n")
 	fmt.Printf("  Web UI / API : http://%s\n", *listenAddr)
-	fmt.Printf("  擬似デバイス : fake-pi-1.local (echo port %d)\n", echoPort)
+	fmt.Printf("  擬似デバイス : vertfx-1..3.local (echo port %d), vertfx-4.local (無応答), 未登録候補 vertfx-5.local\n", echoPort)
 	fmt.Printf("  CLI JWT      : %s\n", cliJWTPath)
 	fmt.Printf("例:\n")
 	fmt.Printf("  DEVICE_FARM_SERVER_URL=http://%s DEVICE_FARM_JWT_FILE=%s go run ./cmd/dfarm acquire --app demo --branch main --tag vertfx-pi --json\n", *listenAddr, cliJWTPath)
