@@ -31,6 +31,12 @@ export interface FocusAfterBookingTarget {
   startMs: number
 }
 
+export interface FocusAfterReleaseTarget {
+  deviceId: string
+  reservationId: string
+  startMs: number
+}
+
 interface TimelineBoardProps {
   devices: DeviceView[]
   suffixes?: string[]
@@ -42,6 +48,8 @@ interface TimelineBoardProps {
   modalOpen: boolean
   focusAfterBooking: FocusAfterBookingTarget | null
   onConsumeFocusAfterBooking: () => void
+  focusAfterRelease: FocusAfterReleaseTarget | null
+  onConsumeFocusAfterRelease: () => void
   onFollowNowWindow: (nowMs: number) => void
   onUserPan: () => void
   onSelectDevice: (view: DeviceView) => void
@@ -83,6 +91,8 @@ export function TimelineBoard({
   modalOpen,
   focusAfterBooking,
   onConsumeFocusAfterBooking,
+  focusAfterRelease,
+  onConsumeFocusAfterRelease,
   onFollowNowWindow,
   onUserPan,
   onSelectDevice,
@@ -288,6 +298,26 @@ export function TimelineBoard({
     }
   }, [nowMs, windowStartMs, windowHours, userPanned, modalOpen, pxPerHour, getLabelColWidth, onFollowNowWindow])
 
+  const ensureElementVisible = useCallback(
+    (target: HTMLElement) => {
+      const scroller = scrollRef.current
+      if (!scroller) return
+      const labelWidth = getLabelColWidth()
+      const sRect = scroller.getBoundingClientRect()
+      const bRect = target.getBoundingClientRect()
+      const visLeft = sRect.left + labelWidth
+      const visRight = sRect.right
+      if (bRect.left < visLeft) {
+        scroller.scrollLeft = Math.max(0, scroller.scrollLeft - (visLeft - bRect.left))
+      } else if (bRect.right > visRight) {
+        // 幅が可視領域より広い帯（返すまでの予約など）は、先頭（左端）が見える位置で止める。
+        const maxShift = Math.max(0, bRect.left - visLeft)
+        scroller.scrollLeft = scroller.scrollLeft + Math.min(bRect.right - visRight, maxShift)
+      }
+    },
+    [getLabelColWidth],
+  )
+
   // モーダル閉鎖時に横位置を保ち、キーボード予約後は作成した帯（または次の空きマス）へフォーカスを移す。
   useEffect(() => {
     const wasOpen = prevModalOpenRef.current
@@ -307,6 +337,7 @@ export function TimelineBoard({
       }
 
       const booked = focusAfterBooking
+      const released = focusAfterRelease
       const triggerInfo = lastTriggerRef.current
       lastTriggerRef.current = null
 
@@ -318,10 +349,26 @@ export function TimelineBoard({
           )
           if (bandBtn && bandBtn.isConnected) {
             bandBtn.focus({ preventScroll: true })
+            ensureElementVisible(bandBtn)
             return
           }
         }
         focusFallbackInRow(booked.deviceId, triggerInfo?.colIdx ?? null)
+        return
+      }
+
+      if (released) {
+        const stillPresent = devices.some((v) =>
+          v.reservations.some((r) => r.id === released.reservationId && !r.released_at),
+        )
+        if (!stillPresent) {
+          onConsumeFocusAfterRelease()
+          const preferredCol = Math.max(
+            0,
+            Math.min(slotsCount - 1, Math.floor((released.startMs - windowStartMs) / SLOT_MS)),
+          )
+          focusFallbackInRow(released.deviceId, preferredCol)
+        }
         return
       }
 
@@ -338,9 +385,38 @@ export function TimelineBoard({
     }
   }, [
     modalOpen,
+    devices,
+    slotsCount,
+    windowStartMs,
     focusAfterBooking,
     onConsumeFocusAfterBooking,
+    focusAfterRelease,
+    onConsumeFocusAfterRelease,
     applyProgrammaticScroll,
+    ensureElementVisible,
+    focusFallbackInRow,
+  ])
+
+  // 予約取消後、再取得の反映がモーダル閉鎖より遅れても帯が消えた直後にフォーカスを戻す。
+  useEffect(() => {
+    if (modalOpen || !focusAfterRelease) return
+    const stillPresent = devices.some((v) =>
+      v.reservations.some((r) => r.id === focusAfterRelease.reservationId && !r.released_at),
+    )
+    if (stillPresent) return
+    onConsumeFocusAfterRelease()
+    const preferredCol = Math.max(
+      0,
+      Math.min(slotsCount - 1, Math.floor((focusAfterRelease.startMs - windowStartMs) / SLOT_MS)),
+    )
+    focusFallbackInRow(focusAfterRelease.deviceId, preferredCol)
+  }, [
+    modalOpen,
+    focusAfterRelease,
+    devices,
+    slotsCount,
+    windowStartMs,
+    onConsumeFocusAfterRelease,
     focusFallbackInRow,
   ])
 
@@ -361,24 +437,6 @@ export function TimelineBoard({
     expectedScrollLeftRef.current = null
     onUserPan()
   }
-
-  const ensureSlotVisible = useCallback(
-    (btn: HTMLButtonElement) => {
-      const scroller = scrollRef.current
-      if (!scroller) return
-      const labelWidth = getLabelColWidth()
-      const sRect = scroller.getBoundingClientRect()
-      const bRect = btn.getBoundingClientRect()
-      const visLeft = sRect.left + labelWidth
-      const visRight = sRect.right
-      if (bRect.left < visLeft) {
-        scroller.scrollLeft = Math.max(0, scroller.scrollLeft - (visLeft - bRect.left))
-      } else if (bRect.right > visRight) {
-        scroller.scrollLeft = scroller.scrollLeft + (bRect.right - visRight)
-      }
-    },
-    [getLabelColWidth],
-  )
 
   const handleTrackPointerDown = (e: PointerEvent<HTMLDivElement>, view: DeviceView) => {
     // タッチ操作では横スクロールを優先する。ドラッグ範囲選択はマウス操作のみ行う。
@@ -407,14 +465,23 @@ export function TimelineBoard({
     }
   }
 
-  const handleTrackPointerUp = (e: PointerEvent<HTMLDivElement>, view: DeviceView) => {
+  const handleTrackPointerUp = (e: PointerEvent<HTMLDivElement>, view: DeviceView, rowIdx: number) => {
     const cur = dragRef.current
     if (!cur || cur.deviceId !== view.device.id || cur.pointerId !== e.pointerId) return
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId)
     }
     setDrag(null)
-    captureBeforeOpen(null, { deviceId: view.device.id })
+    const targetSlotMs =
+      cur.anchorSlotMs === cur.currentSlotMs
+        ? cur.anchorSlotMs
+        : Math.min(cur.anchorSlotMs, cur.currentSlotMs)
+    const colIdx = Math.max(
+      0,
+      Math.min(slotsCount - 1, Math.round((targetSlotMs - windowStartMs) / SLOT_MS)),
+    )
+    const slotBtn = slotButtonRefs.current.get(`${rowIdx}:${colIdx}`) ?? null
+    captureBeforeOpen(slotBtn, { deviceId: view.device.id, rowIdx, colIdx })
     if (cur.anchorSlotMs === cur.currentSlotMs) {
       const [startMs, endMs] = computeInitialBookingRange(view, cur.anchorSlotMs, nowMs)
       onPickRange(view.device.id, startMs, endMs)
@@ -454,7 +521,7 @@ export function TimelineBoard({
       const btn = slotButtonRefs.current.get(`${next.row}:${next.col}`)
       if (btn) {
         btn.focus({ preventScroll: true })
-        ensureSlotVisible(btn)
+        ensureElementVisible(btn)
       }
       return
     }
@@ -636,7 +703,7 @@ export function TimelineBoard({
                   style={{ width: `${trackWidth}px` }}
                   onPointerDown={(e) => handleTrackPointerDown(e, view)}
                   onPointerMove={(e) => handleTrackPointerMove(e, view)}
-                  onPointerUp={(e) => handleTrackPointerUp(e, view)}
+                  onPointerUp={(e) => handleTrackPointerUp(e, view, rowIdx)}
                   onPointerCancel={handleTrackPointerCancel}
                 >
                   {/* 縦グリッド線（1 時間ごと・日付境界） */}

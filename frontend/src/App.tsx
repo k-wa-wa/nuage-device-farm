@@ -29,7 +29,11 @@ import { LeaseDetailModal, ReservationDetailModal } from './components/BandDetai
 import { DeviceDetailModal } from './components/DeviceDetailModal'
 import { DeviceFormModal } from './components/DeviceFormModal'
 import { ReservationModal } from './components/ReservationModal'
-import { TimelineBoard, type FocusAfterBookingTarget } from './components/TimelineBoard'
+import {
+  TimelineBoard,
+  type FocusAfterBookingTarget,
+  type FocusAfterReleaseTarget,
+} from './components/TimelineBoard'
 import {
   computeDefaultWindowStart,
   formatShortDateTime,
@@ -73,6 +77,7 @@ function DeviceFarmMain() {
   const [focusNowSignal, setFocusNowSignal] = useState(0)
   const [userPanned, setUserPanned] = useState(false)
   const [focusAfterBooking, setFocusAfterBooking] = useState<FocusAfterBookingTarget | null>(null)
+  const [focusAfterRelease, setFocusAfterRelease] = useState<FocusAfterReleaseTarget | null>(null)
 
   const [deviceDetailId, setDeviceDetailId] = useState<string | null>(null)
   const [leaseDetail, setLeaseDetail] = useState<{ deviceTitle: string; lease: Lease } | null>(null)
@@ -98,6 +103,8 @@ function DeviceFarmMain() {
   const [disableConfirm, setDisableConfirm] = useState<DeviceView | null>(null)
   const [reservationConfirm, setReservationConfirm] = useState<{
     id: string
+    deviceId: string
+    startsAtMs: number
     title: string
     reservedBy: string
     mode: 'window' | 'until_released'
@@ -203,6 +210,10 @@ function DeviceFarmMain() {
 
   const handleConsumeFocusAfterBooking = useCallback(() => {
     setFocusAfterBooking(null)
+  }, [])
+
+  const handleConsumeFocusAfterRelease = useCallback(() => {
+    setFocusAfterRelease(null)
   }, [])
 
   const handleSaveDevice = async (input: DeviceInput) => {
@@ -312,16 +323,25 @@ function DeviceFarmMain() {
     }
   }
 
-  const handleReleaseReservation = async (id: string) => {
-    const key = `res:${id}`
+  const handleReleaseReservation = async (target: {
+    id: string
+    deviceId: string
+    startsAtMs: number
+  }) => {
+    const key = `res:${target.id}`
     if (busyKeys[key]) return
     setBusy(key, true)
     try {
-      await releaseReservation(id)
-      setReservationConfirm(null)
-      setReservationDetail(null)
+      await releaseReservation(target.id)
+      setFocusAfterRelease({
+        deviceId: target.deviceId,
+        reservationId: target.id,
+        startMs: target.startsAtMs,
+      })
       toast('予約を終了しました。', 'success')
       await loadAll(false)
+      setReservationConfirm(null)
+      setReservationDetail(null)
     } catch (err) {
       toast(formatApiError(err, '終了に失敗しました。'), 'warn')
     } finally {
@@ -434,6 +454,8 @@ function DeviceFarmMain() {
                 modalOpen={anyModalOpen}
                 focusAfterBooking={focusAfterBooking}
                 onConsumeFocusAfterBooking={handleConsumeFocusAfterBooking}
+                focusAfterRelease={focusAfterRelease}
+                onConsumeFocusAfterRelease={handleConsumeFocusAfterRelease}
                 onFollowNowWindow={handleFollowNowWindow}
                 onUserPan={handleUserPan}
                 onSelectDevice={(view) => setDeviceDetailId(view.device.id)}
@@ -546,6 +568,8 @@ function DeviceFarmMain() {
             setReservationDetail(null)
             setReservationConfirm({
               id: r.id,
+              deviceId: r.device_id,
+              startsAtMs: Date.parse(r.starts_at),
               title: reservationDetail.deviceTitle,
               reservedBy: r.reserved_by,
               mode: r.mode,
@@ -670,7 +694,7 @@ function DeviceFarmMain() {
               <Button
                 variant="danger"
                 loading={resConfirmBusy}
-                onClick={() => void handleReleaseReservation(reservationConfirm.id)}
+                onClick={() => void handleReleaseReservation(reservationConfirm)}
               >
                 {reservationConfirm.mode === 'until_released' ? '終了する' : '取り消す'}
               </Button>
