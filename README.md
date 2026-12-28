@@ -132,21 +132,78 @@ kustomize build k8s/overlays/prod | kubeconform -strict -summary
 - `MDNS_SCAN_CIDR`: 5353/udp 一斉問い合わせの対象 CIDR（`allowed_cidrs` 内に収まる必要がある）
 - 任意: `LISTEN_ADDR`（既定 `:8090`）、`MDNS_PORT`（既定 `5353`）、`MDNS_TIMEOUT`（既定 `3s`）、`DIAL_TIMEOUT`（既定 `5s`）、`NETWORK_NAME`（既定 `lan`）
 
-## 導入に要る設定（nuage-cluster 側）
+## 導入に要る設定
 
-本リポジトリは `nuage-cluster` や `vertfx` を変更しない。本番導入時は `nuage-cluster` 側で次を設定する。
+本リポジトリは `nuage-cluster` や `vertfx` を変更しない。本番導入時は、このリポジトリ側と `nuage-cluster` 側で次を設定する。
 
-1. **Argo CD 登録と Secret**
-   - `manifests/apps/multi-repo-deploy.yaml` に `nuage-device-farm`（`k8s/overlays/prod`）を登録する。
-   - Namespace `nuage-device-farm` に PostgreSQL 用の Secret `device-farm-postgres-secret`（キー: `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`）を SOPS 経由で用意する。
-2. **SPIRE の身元登録（`manifests/apps/spire/`）**
-   - 予約サーバー Pod 用 `ClusterSPIFFEID`: `spiffe://nuage/ns/nuage-device-farm/sa/device-farm-server`（ServiceAccount `device-farm-server`）。`spiffe-helper` サイドカーが `aud: device-farm-relay` の JWT-SVID を `/run/spiffe/jwt/relay.jwt` へ書き出す。
+### このリポジトリ側（Secret 本体）
+
+- `k8s/overlays/prod/secrets/secrets.yaml` で、Namespace `nuage-device-farm` の Secret `device-farm-postgres-secret`（キー: `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`）に `<path:secrets/prod-secrets.yaml#...>` 参照を定義している。
+- 暗号化本体 `k8s/overlays/prod/secrets/prod-secrets.yaml` はリポジトリに含めず、人間が作成してマージ前に導入用の PR のブランチ（`master` ではない）へ追加する。
+- DB は当面、本リポジトリの専用 PostgreSQL（StatefulSet）を使う。将来の `nuage-cluster` 既存 PostgreSQL への移行は別作業とする。
+
+#### `k8s/overlays/prod/secrets/prod-secrets.yaml` の作成手順（人間向け・初回専用）
+
+平文ファイルをディスクに残さず、生成したパスワードを画面・トレースにも出さない。DSN が `postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@postgres:5432/$(POSTGRES_DB)...` と URL に直接埋め込まれるため、パスワードは URL 予約文字を含まない hex 64 文字のみにする。`atelier` に既存のコマンド（`sops`, `head`, `od`, `tr`, `mktemp`, `mv`, `rm`）だけで完結する。
+
+> `POSTGRES_PASSWORD` が効くのは、`postgres:16` が空の PVC を初期化するときだけである。この手順は初回の作成専用であり、既に稼働中の DB でパスワードを変える場合は DB 側の変更も必要になる。
+> `POSTGRES_USER`・`POSTGRES_DB` を変更する場合も、URL で特別な意味を持たない英数字・`_`・`-` のみを使う。
+
+```bash
+# リポジトリルートで実行する
+(
+  set +x
+  set -euo pipefail
+  umask 077
+  out="k8s/overlays/prod/secrets/prod-secrets.yaml"
+  if [ -e "$out" ]; then
+    echo "already exists: $out" >&2
+    exit 1
+  fi
+  tmp="$(mktemp "${out}.tmp.XXXXXX")"
+  trap 'rm -f "$tmp"' EXIT
+  pw="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  printf 'POSTGRES_USER: dfarm\nPOSTGRES_PASSWORD: %s\nPOSTGRES_DB: dfarm\n' "$pw" \
+    | sops encrypt --input-type yaml --output-type yaml \
+        --filename-override "$out" \
+        > "$tmp"
+  unset pw
+  mv "$tmp" "$out"
+)
+```
+
+作成後に作業ブランチが `master` でないことと、暗号化済みであることを確認したときだけ、導入用の PR のブランチへ追加して push する（`sops filestatus` は平文でも終了コード `0` を返すため、`grep` で判定する）。
+
+```bash
+(
+  set -euo pipefail
+  f="k8s/overlays/prod/secrets/prod-secrets.yaml"
+  branch="$(git branch --show-current)"
+  test -n "$branch" && test "$branch" != "master"
+  sops filestatus "$f" | grep -q '"encrypted":true'
+  git add "$f"
+  git commit -m "chore: 本番用 SOPS 暗号化 Secret を追加" -- "$f"
+  git push
+)
+```
+
+### `nuage-cluster` 側
+
+1. **Argo CD 登録**
+   - `manifests/apps/multi-repo-deploy.yaml` に `nuage-device-farm` の 1 要素（`appName`・`url`・`revision`、`path` は `k8s/overlays/prod`）を登録する。`argocd-vault-plugin-kustomize` と `AVP_TYPE=sops` は同ファイルの template に共通で定義されている。
+2. **SPIRE の身元登録と JWKS 公開（`manifests/apps/spire/`）**
+   - 予約サーバー Pod 用 `ClusterSPIFFEID`: `spiffe://nuage/ns/nuage-device-farm/sa/device-farm-server`（ServiceAccount `device-farm-server`、label `app: device-farm-backend`）。`spiffe-helper` サイドカーが `aud: device-farm-relay` の JWT-SVID を `/run/spiffe/jwt/relay.jwt` へ書き出す。
    - CLI（`atelier`）用 `ClusterStaticEntry`: `spiffe://nuage/host/atelier/device-farm`（`spiffe-helper` が `aud: device-farm` の JWT-SVID を書き出す）。
-3. **`egress-gateway`（NixOS）への `relay` 配置と経路**
-   - `nuage-cluster/nix/flake.nix` の input に `nuage-device-farm` を追加し、`packages.x86_64-linux.relay` を動かす systemd ユニットを追加する。
-   - `relay` は `192.168.1.0/24` 向けの 5353/udp と許可ポート（22, 8787）へだけ到達できればよい。
-   - 予約サーバー（k8s）から `egress-gateway` の `relay_url`（`config/policy.yaml` と `k8s/base/policy.yaml` で一致させる）へ届く経路を開ける。
+   - `egress-gateway`（k8s 外）が JWT を検証できるよう、`spiffe-oidc-discovery-provider` の `/keys` を LAN 内向け Ingress（`spire-oidc.wpcapp.net`）で公開する。
+3. **中継役用 Service と `egress-gateway`（NixOS）への `relay` 配置・経路**
+   - `manifests/apps/external-service/base/device-farm-relay.yaml` で Service `device-farm-relay`（port `8090`、宛先 `10.20.1.30`）を作成する。予約サーバーは `http://device-farm-relay.external-service.svc.cluster.local:8090` へ接続する（`config/policy.yaml` と `k8s/base/policy.yaml` で一致させる）。
+   - `nuage-cluster/nix/flake.nix` の input に `nuage-device-farm` を追加し、`packages.x86_64-linux.relay` を動かす systemd ユニットを追加する。必須環境変数は `POLICY_CONFIG_PATH`（flake input の `config/policy.yaml` を指す）、`SPIFFE_JWKS_URL=https://spire-oidc.wpcapp.net/keys`、`SPIFFE_JWT_AUDIENCE=device-farm-relay`、`ALLOWED_SERVER_SPIFFE_IDS=spiffe://nuage/ns/nuage-device-farm/sa/device-farm-server`、`MDNS_SCAN_CIDR=192.168.1.0/24` である（詳細は「必須設定と環境変数」を参照）。
+   - `relay` は `192.168.1.0/24` 向けの 5353/udp と許可ポート（22, 8787）へだけ到達できればよい。`egress-gateway` の 8090/tcp は k8s ノードからの接続のみ許可する。
 4. **Ingress / アクセス制限**
    - Web UI はログインなしのため、`device-farm.wpcapp.net` は家の LAN と Tailscale からのみ開ける前提で LB / Ingress を制限する。
 5. **`atelier` への CLI 配置**
    - `packages.<system>.dfarm` を `atelier`（必要なら Mac）へ導入する。
+
+### マージ順序
+
+導入用の PR に人間が `k8s/overlays/prod/secrets/prod-secrets.yaml` を追加してマージした後に、`nuage-cluster` 側の PR をマージする。逆にすると Argo CD の同期が失敗する。

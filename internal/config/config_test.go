@@ -33,6 +33,10 @@ func TestConfigFilesLoadAndMatchK8sCopy(t *testing.T) {
 	if _, ok := p.DeviceTypes["raspberry-pi-5"]; !ok {
 		t.Fatal("expected raspberry-pi-5 in policy.yaml")
 	}
+	const wantRelayURL = "http://device-farm-relay.external-service.svc.cluster.local:8090"
+	if got := p.Networks["lan"].RelayURL; got != wantRelayURL {
+		t.Fatalf("lan relay_url = %q, want %q", got, wantRelayURL)
+	}
 	c, err := config.LoadCallersFile(filepath.Join(repoRoot, "config", "callers.yaml"))
 	if err != nil {
 		t.Fatalf("LoadCallersFile failed: %v", err)
