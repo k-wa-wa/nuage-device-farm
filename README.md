@@ -139,7 +139,7 @@ kustomize build k8s/overlays/prod | kubeconform -strict -summary
 ### このリポジトリ側（Secret 本体）
 
 - `k8s/overlays/prod/secrets/secrets.yaml` で、Namespace `nuage-device-farm` の Secret `device-farm-postgres-secret`（キー: `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`）に `<path:secrets/prod-secrets.yaml#...>` 参照を定義している。
-- 暗号化本体 `k8s/overlays/prod/secrets/prod-secrets.yaml` はリポジトリに含めず、人間が作成してマージ前にこのブランチへ追加する。
+- 暗号化本体 `k8s/overlays/prod/secrets/prod-secrets.yaml` はリポジトリに含めず、人間が作成してマージ前に導入用の PR のブランチ（`master` ではない）へ追加する。
 - DB は当面、本リポジトリの専用 PostgreSQL（StatefulSet）を使う。将来の `nuage-cluster` 既存 PostgreSQL への移行は別作業とする。
 
 #### `k8s/overlays/prod/secrets/prod-secrets.yaml` の作成手順（人間向け・初回専用）
@@ -172,13 +172,19 @@ kustomize build k8s/overlays/prod | kubeconform -strict -summary
 )
 ```
 
-作成後に暗号化済みであることを確認し、このブランチへ追加して push する。
+作成後に作業ブランチが `master` でないことと、暗号化済みであることを確認したときだけ、導入用の PR のブランチへ追加して push する（`sops filestatus` は平文でも終了コード `0` を返すため、`grep` で判定する）。
 
 ```bash
-sops filestatus k8s/overlays/prod/secrets/prod-secrets.yaml  # {"encrypted":true} を確認する
-git add k8s/overlays/prod/secrets/prod-secrets.yaml
-git commit -m "chore: 本番用 SOPS 暗号化 Secret を追加"
-git push
+(
+  set -euo pipefail
+  f="k8s/overlays/prod/secrets/prod-secrets.yaml"
+  branch="$(git branch --show-current)"
+  test -n "$branch" && test "$branch" != "master"
+  sops filestatus "$f" | grep -q '"encrypted":true'
+  git add "$f"
+  git commit -m "chore: 本番用 SOPS 暗号化 Secret を追加" -- "$f"
+  git push
+)
 ```
 
 ### `nuage-cluster` 側
@@ -191,7 +197,7 @@ git push
    - `egress-gateway`（k8s 外）が JWT を検証できるよう、`spiffe-oidc-discovery-provider` の `/keys` を LAN 内向け Ingress（`spire-oidc.wpcapp.net`）で公開する。
 3. **中継役用 Service と `egress-gateway`（NixOS）への `relay` 配置・経路**
    - `manifests/apps/external-service/base/device-farm-relay.yaml` で Service `device-farm-relay`（port `8090`、宛先 `10.20.1.30`）を作成する。予約サーバーは `http://device-farm-relay.external-service.svc.cluster.local:8090` へ接続する（`config/policy.yaml` と `k8s/base/policy.yaml` で一致させる）。
-   - `nuage-cluster/nix/flake.nix` の input に `nuage-device-farm` を追加し、`packages.x86_64-linux.relay` を動かす systemd ユニットを追加する。主な環境変数は `SPIFFE_JWKS_URL=https://spire-oidc.wpcapp.net/keys`、`SPIFFE_JWT_AUDIENCE=device-farm-relay`、`ALLOWED_SERVER_SPIFFE_IDS=spiffe://nuage/ns/nuage-device-farm/sa/device-farm-server`、`MDNS_SCAN_CIDR=192.168.1.0/24`（詳細は「必須設定と環境変数」を参照）。
+   - `nuage-cluster/nix/flake.nix` の input に `nuage-device-farm` を追加し、`packages.x86_64-linux.relay` を動かす systemd ユニットを追加する。必須環境変数は `POLICY_CONFIG_PATH`（flake input の `config/policy.yaml` を指す）、`SPIFFE_JWKS_URL=https://spire-oidc.wpcapp.net/keys`、`SPIFFE_JWT_AUDIENCE=device-farm-relay`、`ALLOWED_SERVER_SPIFFE_IDS=spiffe://nuage/ns/nuage-device-farm/sa/device-farm-server`、`MDNS_SCAN_CIDR=192.168.1.0/24` である（詳細は「必須設定と環境変数」を参照）。
    - `relay` は `192.168.1.0/24` 向けの 5353/udp と許可ポート（22, 8787）へだけ到達できればよい。`egress-gateway` の 8090/tcp は k8s ノードからの接続のみ許可する。
 4. **Ingress / アクセス制限**
    - Web UI はログインなしのため、`device-farm.wpcapp.net` は家の LAN と Tailscale からのみ開ける前提で LB / Ingress を制限する。
@@ -200,4 +206,4 @@ git push
 
 ### マージ順序
 
-本 PR に人間が `k8s/overlays/prod/secrets/prod-secrets.yaml` を追加してマージした後に、`nuage-cluster` 側の PR をマージする。逆にすると Argo CD の同期が失敗する。
+導入用の PR に人間が `k8s/overlays/prod/secrets/prod-secrets.yaml` を追加してマージした後に、`nuage-cluster` 側の PR をマージする。逆にすると Argo CD の同期が失敗する。
