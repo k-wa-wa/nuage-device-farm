@@ -318,6 +318,34 @@ export function TimelineBoard({
     [getLabelColWidth],
   )
 
+  const ensureBandStartVisible = useCallback(
+    (target: HTMLElement) => {
+      const scroller = scrollRef.current
+      if (!scroller) return
+      const labelWidth = getLabelColWidth()
+      const sRect = scroller.getBoundingClientRect()
+      const bRect = target.getBoundingClientRect()
+      const visLeft = sRect.left + labelWidth
+      const visRight = sRect.right
+      const visWidth = Math.max(0, visRight - visLeft)
+      // 帯の左端（開始位置）がすでに可視範囲内なら動かさない。
+      // 「返すまで」など右端が表示窓の外まで伸びる帯で、横送りや「今」の追従停止を起こさないためである。
+      if (bRect.left >= visLeft && bRect.left < visRight) {
+        return
+      }
+      const lead = Math.min(pxPerHour * 0.5, visWidth * 0.2)
+      const nextLeft = Math.max(0, scroller.scrollLeft + (bRect.left - visLeft) - lead)
+      const nowStillVisible =
+        nowX !== null && nowX >= nextLeft && nowX <= nextLeft + visWidth
+      if (nowStillVisible) {
+        applyProgrammaticScroll(nextLeft)
+      } else {
+        scroller.scrollLeft = nextLeft
+      }
+    },
+    [getLabelColWidth, pxPerHour, nowX, applyProgrammaticScroll],
+  )
+
   // モーダル閉鎖時に横位置を保ち、キーボード予約後は作成した帯（または次の空きマス）へフォーカスを移す。
   useEffect(() => {
     const wasOpen = prevModalOpenRef.current
@@ -349,7 +377,7 @@ export function TimelineBoard({
           )
           if (bandBtn && bandBtn.isConnected) {
             bandBtn.focus({ preventScroll: true })
-            ensureElementVisible(bandBtn)
+            ensureBandStartVisible(bandBtn)
             return
           }
         }
@@ -393,7 +421,7 @@ export function TimelineBoard({
     focusAfterRelease,
     onConsumeFocusAfterRelease,
     applyProgrammaticScroll,
-    ensureElementVisible,
+    ensureBandStartVisible,
     focusFallbackInRow,
   ])
 
