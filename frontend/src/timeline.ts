@@ -8,6 +8,11 @@ export const MS_PER_MINUTE = 60 * 1000
 export const MS_PER_HOUR = 60 * MS_PER_MINUTE
 export const SLOT_MINUTES = 30
 export const SLOT_MS = SLOT_MINUTES * MS_PER_MINUTE
+/** 予約フォームの日付入力で許可する最小・最大年 */
+export const MIN_INPUT_YEAR = 1900
+export const MAX_INPUT_YEAR = 9999
+/** 「返すまで」の開始時刻を「今から」として許容する過去側の猶予（画面を開いて数分後に押す操作を壊さない） */
+export const PAST_START_GRACE_MS = 5 * MS_PER_MINUTE
 
 /** 1 回の表示窓の長さ（時間） */
 export const WINDOW_HOURS = 48
@@ -178,6 +183,36 @@ export function splitLocalDateTime(value: string): { date: string; time: string 
  */
 export function joinLocalDateTime(date: string, time: string): string {
   return `${date}T${time}`
+}
+
+/**
+ * `YYYY-MM-DD` または `YYYY-MM-DDTHH:mm` の年が入力許可範囲（1900〜9999）かを判定する。
+ */
+export function isValidInputYear(value: string): boolean {
+  const match = /^(\d+)-/.exec(value)
+  if (!match) return false
+  const year = Number(match[1])
+  return Number.isFinite(year) && year >= MIN_INPUT_YEAR && year <= MAX_INPUT_YEAR
+}
+
+/**
+ * `YYYY-MM-DDTHH:mm` の年が許可範囲かつ有効なローカル日時であればエポックミリ秒を返す。
+ */
+export function parseValidLocalDateTimeMs(value: string): number | null {
+  if (!isValidInputYear(value)) return null
+  const ms = new Date(value).getTime()
+  return Number.isFinite(ms) ? ms : null
+}
+
+/**
+ * 「返すまで」の予約開始が現在時刻より許容猶予を超えて過去かを判定する。
+ */
+export function isStartTooFarInPast(
+  startMs: number,
+  nowMs: number,
+  graceMs = PAST_START_GRACE_MS,
+): boolean {
+  return startMs < nowMs - graceMs
 }
 
 /**
