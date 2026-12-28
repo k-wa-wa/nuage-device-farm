@@ -277,8 +277,21 @@ export function ReservationModal({
                 if (e.key === 'Enter' || e.key === ' ') openPickerSafe(e.currentTarget)
               }}
               onChange={(e) => {
-                setStartsAt(joinLocalDateTime(e.target.value, startParts.time))
+                const nextStartsAt = joinLocalDateTime(e.target.value, startParts.time)
+                setStartsAt(nextStartsAt)
                 if (startsAtError) setStartsAtError(null)
+                const prevStartMs = new Date(startsAt).getTime()
+                const nextStartMs = new Date(nextStartsAt).getTime()
+                const prevEndMs = new Date(endsAt).getTime()
+                if (
+                  Number.isFinite(prevStartMs) &&
+                  Number.isFinite(nextStartMs) &&
+                  Number.isFinite(prevEndMs) &&
+                  prevStartMs !== nextStartMs
+                ) {
+                  setEndsAt(toLocalInputValue(new Date(prevEndMs + (nextStartMs - prevStartMs))))
+                  if (endsAtError) setEndsAtError(null)
+                }
               }}
             />
             <input

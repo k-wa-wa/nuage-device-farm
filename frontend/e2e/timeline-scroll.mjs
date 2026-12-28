@@ -587,6 +587,112 @@ async function main() {
     assert.equal(uiChecks.afterJumpDateLabel, farDayShort, `date label should jump to ${farDayShort}`)
     assert.equal(uiChecks.nowLineVisible, true, 'clicking 今 should return to current window')
 
+    // カレンダー入力欄の min 属性、およびクリック・Enter で showPicker が呼ばれること
+    const todayValue = toLocalDateAndTime(Date.now()).date
+    const pickerCheck = await evalJS(
+      cdp,
+      `(async () => {
+        const input = document.querySelector('.df-tl-date-input')
+        const minAttr = input.getAttribute('min')
+        let calls = 0
+        const orig = input.showPicker
+        input.showPicker = () => { calls++ }
+        input.click()
+        input.focus({ preventScroll: true })
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+        input.showPicker = orig
+        return { minAttr, calls }
+      })()`,
+    )
+    assert.equal(pickerCheck.minAttr, todayValue, `date input min should be today (${todayValue})`)
+    assert.equal(pickerCheck.calls, 2, `showPicker should be called on click and Enter, got ${pickerCheck.calls}`)
+
+    // 390px で日付にフォーカスしたときの枠の上端がヘッダー内に収まっていること
+    const focusBoxCheck = await evalJS(
+      cdp,
+      `(() => {
+        const headerRect = document.querySelector('.df-tl-header').getBoundingClientRect()
+        const pickerRect = document.querySelector('.df-tl-date-picker').getBoundingClientRect()
+        // outline: 2px + outline-offset: 1px = 3px
+        return {
+          headerTop: headerRect.top,
+          pickerTop: pickerRect.top,
+          clearanceTop: pickerRect.top - headerRect.top,
+        }
+      })()`,
+    )
+    assert.ok(
+      focusBoxCheck.clearanceTop >= 3,
+      `date picker focus outline top would be clipped: clearanceTop=${focusBoxCheck.clearanceTop}`,
+    )
+
+    // 1440x900 で上部の範囲表示（.df-range-label）が無いこと
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false })
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+      hasTouch: false,
+    })
+    await sleep(200)
+    const hasRangeLabel = await evalJS(cdp, `Boolean(document.querySelector('.df-range-label'))`)
+    assert.equal(hasRangeLabel, false, 'PC header should not show duplicate .df-range-label')
+
+    // 390x844: 開始日を 5 日後に変えると終了日も追従し、そのまま予約すると表示窓がその日へ移ること
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+      hasTouch: true,
+    })
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true })
+    await sleep(200)
+    const fiveDaysLaterParts = toLocalDateAndTime(Date.now() + 5 * 24 * 3600 * 1000)
+    const shiftEndAndJumpCheck = await evalJS(
+      cdp,
+      `(async () => {
+        const row = document.querySelectorAll('.df-tl-row')[3]
+        const slot = row.querySelector('.df-tl-slot:not([disabled])')
+        slot.focus({ preventScroll: true })
+        slot.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+        await new Promise(r => setTimeout(r, 250))
+        const setVal = (el, v) => {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+          setter.call(el, v)
+          el.dispatchEvent(new Event('input', { bubbles: true }))
+          el.dispatchEvent(new Event('change', { bubbles: true }))
+        }
+        const nameInput = document.querySelector('[role="dialog"] input[type="text"], [role="dialog"] input:not([type])')
+        setVal(nameInput, 'e2e-5days')
+        setVal(document.querySelector('#res-start-date'), ${JSON.stringify(fiveDaysLaterParts.date)})
+        await new Promise(r => setTimeout(r, 100))
+        const endDateAfterShift = document.querySelector('#res-end-date').value
+        const submitBtn = [...document.querySelectorAll('[role="dialog"] .nui-modal-footer button')].find(b => b.textContent.includes('予約する'))
+        submitBtn.click()
+        const end = Date.now() + 8000
+        while (Date.now() < end && document.querySelector('[role="dialog"]')) {
+          await new Promise(r => setTimeout(r, 80))
+        }
+        await new Promise(r => setTimeout(r, 300))
+        return {
+          endDateAfterShift,
+          hasBandInBoard: document.body.innerText.includes('e2e-5days'),
+        }
+      })()`,
+    )
+    assert.equal(
+      shiftEndAndJumpCheck.endDateAfterShift,
+      fiveDaysLaterParts.date,
+      `end date should follow start date shift: expected ${fiveDaysLaterParts.date}, got ${shiftEndAndJumpCheck.endDateAfterShift}`,
+    )
+    assert.equal(
+      shiftEndAndJumpCheck.hasBandInBoard,
+      true,
+      'booking 5 days ahead should shift the board window so the new band is visible',
+    )
+
     // relay_unavailable と unreachable の両方が「デバイスに接続できません」になり「中継役」が出ないこと
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
       source: `(() => {
@@ -616,9 +722,14 @@ async function main() {
     const healthCheck = await evalJS(
       cdp,
       `(() => {
-        const texts = [...document.querySelectorAll('.df-tl-device-status')].map(el => el.textContent?.trim())
+        const els = [...document.querySelectorAll('.df-tl-device-status')]
+        const texts = els.map(el => el.textContent?.trim())
+        const overflowed = els
+          .filter(el => el.textContent?.trim() === 'デバイスに接続できません' && el.scrollWidth > el.clientWidth)
+          .map(el => ({ text: el.textContent?.trim(), scrollWidth: el.scrollWidth, clientWidth: el.clientWidth }))
         return {
           texts,
+          overflowed,
           bodyHasRelay: document.body.innerText.includes('中継役'),
         }
       })()`,
@@ -628,6 +739,11 @@ async function main() {
       healthCheck.texts.filter((t) => t === 'デバイスに接続できません').length,
       2,
       `both relay_unavailable and unreachable should render デバイスに接続できません, got: ${JSON.stringify(healthCheck.texts)}`,
+    )
+    assert.deepEqual(
+      healthCheck.overflowed,
+      [],
+      `device status text must wrap without horizontal truncation: ${JSON.stringify(healthCheck.overflowed)}`,
     )
 
     assert.deepEqual(cdp.consoleErrors, [], `console errors found: ${cdp.consoleErrors.join('; ')}`)

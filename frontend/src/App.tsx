@@ -36,9 +36,10 @@ import {
 } from './components/TimelineBoard'
 import {
   computeDefaultWindowStart,
+  formatDateInputValue,
   formatShortDateTime,
-  formatWindowRangeLabel,
   MS_PER_HOUR,
+  parseDateInputToWindowStart,
   SHIFT_HOURS,
   WINDOW_HOURS,
 } from './timeline'
@@ -236,11 +237,21 @@ function DeviceFarmMain() {
 
   const handleCreateReservation = async (input: CreateReservationInput) => {
     const created = await createReservation(input)
+    const startMs = Date.parse(created.starts_at)
     setFocusAfterBooking({
       deviceId: created.device_id,
       reservationId: created.id,
-      startMs: Date.parse(created.starts_at),
+      startMs,
     })
+    const windowEndMs = windowStartMs + WINDOW_HOURS * MS_PER_HOUR
+    if (Number.isFinite(startMs) && (startMs < windowStartMs || startMs >= windowEndMs)) {
+      const targetWindowStart = parseDateInputToWindowStart(formatDateInputValue(startMs))
+      if (targetWindowStart !== null) {
+        setUserPanned(true)
+        setWindowStartMs(targetWindowStart)
+        setFocusWindowStartSignal((n) => n + 1)
+      }
+    }
     toast('予約しました。', 'success')
     await loadAll(false)
   }
@@ -385,19 +396,11 @@ function DeviceFarmMain() {
     reservationConfirm !== null ||
     queueConfirm !== null
 
-  const rangeLabel = useMemo(
-    () => formatWindowRangeLabel(windowStartMs, WINDOW_HOURS),
-    [windowStartMs],
-  )
-
   return (
     <div className="df-shell">
       <header className="df-topbar">
         <div className="df-topbar-brand">
           <h1 className="df-brand-title">Device Farm</h1>
-          {devices.length > 0 && (
-            <span className="df-range-label df-mono df-tabular">{rangeLabel}</span>
-          )}
         </div>
 
         {devices.length > 0 && (

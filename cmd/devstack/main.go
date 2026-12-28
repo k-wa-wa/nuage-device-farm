@@ -45,15 +45,28 @@ func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	listenAddr := flag.String("listen", "127.0.0.1:8080", "予約サーバー待ち受けアドレス")
 	staticDir := flag.String("static", "", "ビルド済み frontend/dist のパス")
-	jwtDir := flag.String("jwt-dir", filepath.Join(os.TempDir(), "nuage-device-farm-dev"), "手元検証用 JWT ファイルの出力先")
+	jwtDir := flag.String("jwt-dir", "", "手元検証用 JWT ファイルの出力先（未指定時は起動ごとに一時ディレクトリを作成）")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if err := os.MkdirAll(*jwtDir, 0o700); err != nil {
+	resolvedJWTDir := *jwtDir
+	createdTempJWTDir := false
+	if resolvedJWTDir == "" {
+		var err error
+		resolvedJWTDir, err = os.MkdirTemp("", "nuage-device-farm-dev-*")
+		if err != nil {
+			logger.Error("一時 jwt-dir を作れない", "err", err)
+			os.Exit(1)
+		}
+		createdTempJWTDir = true
+	} else if err := os.MkdirAll(resolvedJWTDir, 0o700); err != nil {
 		logger.Error("jwt-dir を作れない", "err", err)
 		os.Exit(1)
+	}
+	if createdTempJWTDir {
+		defer os.RemoveAll(resolvedJWTDir)
 	}
 
 	// 1. テスト用 JWKS と JWT-SVID 発行器
@@ -92,8 +105,8 @@ func main() {
 		return s
 	}
 
-	cliJWTPath := filepath.Join(*jwtDir, "cli.jwt")
-	srvJWTPath := filepath.Join(*jwtDir, "server.jwt")
+	cliJWTPath := filepath.Join(resolvedJWTDir, "cli.jwt")
+	srvJWTPath := filepath.Join(resolvedJWTDir, "server.jwt")
 	_ = os.WriteFile(cliJWTPath, []byte(sign("spiffe://nuage/host/atelier/device-farm", "device-farm")), 0o600)
 	_ = os.WriteFile(srvJWTPath, []byte(sign("spiffe://nuage/ns/nuage-device-farm/sa/device-farm-server", "device-farm-relay")), 0o600)
 

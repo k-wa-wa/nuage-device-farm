@@ -10,6 +10,7 @@ import {
   findInitialTabCell,
   findNextSelectableCell,
   formatClock,
+  formatDateInputValue,
   formatShortDateTime,
   isSlotPast,
   isSlotSelectable,
@@ -134,6 +135,8 @@ export function TimelineBoard({
 
   const [scrollLeft, setScrollLeft] = useState(0)
   const [drag, setDrag] = useState<DragState | null>(null)
+  const [draftDate, setDraftDate] = useState<string | null>(null)
+  const dateTypingRef = useRef(false)
   const dragRef = useRef<DragState | null>(null)
   dragRef.current = drag
 
@@ -182,6 +185,19 @@ export function TimelineBoard({
   const visibleDateValue = useMemo(
     () => computeVisibleDateValue(windowStartMs, scrollLeft, pxPerHour),
     [windowStartMs, scrollLeft, pxPerHour],
+  )
+  const minDateValue = useMemo(() => formatDateInputValue(nowMs), [nowMs])
+  const commitDateInput = useCallback(
+    (raw: string) => {
+      dateTypingRef.current = false
+      setDraftDate(null)
+      const nextStart = parseDateInputToWindowStart(raw)
+      const todayStart = parseDateInputToWindowStart(minDateValue)
+      if (nextStart === null) return
+      if (todayStart !== null && nextStart < todayStart) return
+      onSelectDate(nextStart)
+    },
+    [minDateValue, onSelectDate],
   )
 
   const nowInWindow = nowMs >= windowStartMs && nowMs <= windowEndMs
@@ -654,8 +670,10 @@ export function TimelineBoard({
                 type="date"
                 className="df-tl-date-input"
                 aria-label="表示する日付を選択"
-                value={visibleDateValue}
+                min={minDateValue}
+                value={draftDate ?? visibleDateValue}
                 onClick={(e) => {
+                  dateTypingRef.current = false
                   try {
                     e.currentTarget.showPicker?.()
                   } catch {
@@ -663,18 +681,47 @@ export function TimelineBoard({
                   }
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
+                  if (/^[0-9]$/.test(e.key)) {
+                    dateTypingRef.current = true
+                    return
+                  }
+                  if (e.key === 'Enter') {
+                    if (dateTypingRef.current && draftDate !== null) {
+                      e.preventDefault()
+                      commitDateInput(draftDate)
+                      return
+                    }
                     try {
                       e.currentTarget.showPicker?.()
                     } catch {
                       // 同上
                     }
+                  } else if (e.key === ' ') {
+                    try {
+                      e.currentTarget.showPicker?.()
+                    } catch {
+                      // 同上
+                    }
+                  } else if (e.key === 'Escape') {
+                    dateTypingRef.current = false
+                    setDraftDate(null)
                   }
                 }}
                 onChange={(e) => {
-                  const nextStart = parseDateInputToWindowStart(e.target.value)
-                  if (nextStart !== null) {
-                    onSelectDate(nextStart)
+                  const raw = e.target.value
+                  const yearPrefix = /^(\d{4})-/.exec(raw)
+                  if (dateTypingRef.current || (yearPrefix && Number(yearPrefix[1]) < 1900)) {
+                    dateTypingRef.current = true
+                    setDraftDate(raw)
+                    return
+                  }
+                  commitDateInput(raw)
+                }}
+                onBlur={() => {
+                  if (draftDate !== null) {
+                    commitDateInput(draftDate)
+                  } else {
+                    dateTypingRef.current = false
                   }
                 }}
               />
