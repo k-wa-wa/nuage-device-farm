@@ -40,18 +40,25 @@ go run ./cmd/devstack --listen 127.0.0.1:8080 --static ./frontend/dist
 ```
 
 3. ブラウザで `http://127.0.0.1:8080` を開く。
-   - 初期状態で `fake-pi-1`（正常・空き）と `offline-pi`（名前が引けません）が登録される。
-   - 右上の「＋」→「機器を探す」で `fake-pi-1.local` / `fake-pi-2.local` を候補表示できる。
-   - 画面の文言や予約作成・貸出停止・要確認解除・削除確認をそのまま試せる。
+   - 初期状態で次の 4 台と順番待ち 2 件が表示される（すべてタグ `vertfx-pi`）。
+     - `vertfx-1.local` — 使用中（`vertfx` / `feat/looper`）＋将来の時間帯予約
+     - `vertfx-2.local` — 「返すまで」の予約中（`k-wa-wa`）
+     - `vertfx-3.local` — 要確認＋将来の時間帯予約
+     - `vertfx-4.local` — 名前が引けません（模擬 mDNS 無応答）
+   - 空いた時間マスを押すかドラッグすると予約モーダルが開き、帯を押すと詳細確認・予約の取り消し／終了ができる。
+   - 左の台名を押すと管理モーダルが開き、要確認の解除・編集・貸出停止／再開・削除ができる。
+   - 表の最後の「＋ 台を追加」→「機器を探す」で未登録候補 `vertfx-5.local` を含めて候補表示できる。
 
 4. 別ターミナルから CLI（`dfarm`）を試す。起動ログに出力された JWT パスを使う。
+   - 初期状態では `vertfx-pi` タグの 4 台すべてが非空きのため、そのまま `acquire --tag vertfx-pi` を実行すると順番待ち（終了コード `3`）になる。
+   - 貸出から返却まで通す場合は、Web UI の「＋ 台を追加」→「機器を探す」で未登録候補 `vertfx-5.local` を選び、タグ `demo` を付けて登録してから次を実行する（順番待ちの `vertfx-pi` に奪われない）。
 
 ```bash
 export DEVICE_FARM_SERVER_URL=http://127.0.0.1:8080
 export DEVICE_FARM_JWT_FILE=/tmp/nuage-device-farm-dev/cli.jwt
 
 go run ./cmd/dfarm list --json
-acq=$(go run ./cmd/dfarm acquire --app demo --branch feat/sample --tag vertfx-pi --json)
+acq=$(go run ./cmd/dfarm acquire --app demo --branch feat/sample --tag demo --json)
 echo "$acq"
 lease_id=$(echo "$acq" | jq -r '.lease.id')
 lease_secret=$(echo "$acq" | jq -r '.lease_secret')

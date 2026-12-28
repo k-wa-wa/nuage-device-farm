@@ -77,9 +77,6 @@ export function DeviceDetailModal({
           )}
           <div className="df-detail-footer-secondary">
             <div className="df-detail-footer-main">
-              <Button variant="secondary" size="sm" icon={<Pencil size={15} />} onClick={onEdit}>
-                編集
-              </Button>
               <Button
                 variant="secondary"
                 size="sm"
@@ -90,13 +87,21 @@ export function DeviceDetailModal({
                 {device.disabled ? '貸出を再開' : '貸出を停止'}
               </Button>
             </div>
-            <IconButton
-              label="削除する"
-              variant="danger"
-              disabled={deleteBusy}
-              icon={<Trash2 size={18} />}
-              onClick={onDelete}
-            />
+            <div className="df-detail-footer-icons">
+              <IconButton
+                label="編集する"
+                className="df-muted-icon-btn"
+                icon={<Pencil size={18} />}
+                onClick={onEdit}
+              />
+              <IconButton
+                label="削除する"
+                variant="danger"
+                disabled={deleteBusy}
+                icon={<Trash2 size={18} />}
+                onClick={onDelete}
+              />
+            </div>
           </div>
         </div>
       }
@@ -113,10 +118,6 @@ export function DeviceDetailModal({
 
         {hasHealthIssue && (
           <Alert tone="warn">{healthErrorLabel(device.health_error_kind)}</Alert>
-        )}
-
-        {device.disabled && (
-          <div className="df-muted">現在、貸出を停止しています。</div>
         )}
 
         {showMetaRows && (
@@ -141,12 +142,6 @@ export function DeviceDetailModal({
             )}
           </dl>
         )}
-
-        {!heading.subtitle &&
-          !device.needs_attention &&
-          !hasHealthIssue &&
-          !device.disabled &&
-          !showMetaRows && <div className="df-muted">設定や操作は下から選べます。</div>}
       </Stack>
     </Modal>
   )

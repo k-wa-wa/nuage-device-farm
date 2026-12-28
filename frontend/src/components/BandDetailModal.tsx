@@ -10,18 +10,9 @@ interface LeaseDetailModalProps {
 
 export function LeaseDetailModal({ deviceTitle, lease, onClose }: LeaseDetailModalProps) {
   return (
-    <Modal
-      open
-      onClose={onClose}
-      title={deviceTitle}
-      footer={
-        <Button variant="secondary" onClick={onClose}>
-          閉じる
-        </Button>
-      }
-    >
+    <Modal open onClose={onClose} title={deviceTitle}>
       <Stack gap="md">
-        <div className="df-band-kind-label df-band-kind-lease">使用中（貸出）</div>
+        <div className="df-band-kind-label df-band-kind-lease">使用中</div>
         <dl className="df-kv-list">
           <div className="df-kv-row">
             <dt>アプリ</dt>
@@ -83,14 +74,9 @@ export function ReservationDetailModal({
       closeDisabled={busy}
       title={deviceTitle}
       footer={
-        <>
-          <Button variant="secondary" disabled={busy} onClick={onClose}>
-            閉じる
-          </Button>
-          <Button variant="danger" loading={busy} onClick={onRequestRelease}>
-            {isUntilReleased ? '予約を終了する' : '予約を取り消す'}
-          </Button>
-        </>
+        <Button variant="danger" loading={busy} onClick={onRequestRelease}>
+          {isUntilReleased ? '予約を終了する' : '予約を取り消す'}
+        </Button>
       }
     >
       <Stack gap="md">

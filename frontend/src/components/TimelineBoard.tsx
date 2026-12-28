@@ -3,9 +3,15 @@ import { Plus } from 'lucide-react'
 import {
   buildDeviceBands,
   buildHourTicks,
-  defaultEndFromSlot,
+  clampSlotRangeEnd,
+  computeInitialBookingRange,
+  computeVisibleDateLabel,
+  findInitialTabCell,
+  findNextSelectableCell,
   formatClock,
   formatShortDateTime,
+  isSlotPast,
+  isSlotSelectable,
   MS_PER_HOUR,
   normalizeSlotRange,
   SLOT_MINUTES,
@@ -25,6 +31,7 @@ interface TimelineBoardProps {
   windowHours: number
   nowMs: number
   focusNowSignal: number
+  onUserPan: () => void
   onSelectDevice: (view: DeviceView) => void
   onSelectLease: (view: DeviceView, lease: Lease) => void
   onSelectReservation: (view: DeviceView, reservation: Reservation) => void
@@ -60,6 +67,7 @@ export function TimelineBoard({
   windowHours,
   nowMs,
   focusNowSignal,
+  onUserPan,
   onSelectDevice,
   onSelectLease,
   onSelectReservation,
@@ -71,6 +79,7 @@ export function TimelineBoard({
   const slotButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
   const didInitialScrollRef = useRef(false)
   const lastFocusSignalRef = useRef(focusNowSignal)
+  const programmaticScrollRef = useRef(false)
 
   const pxPerHour = compact ? 88 : 64
   const slotWidth = (pxPerHour * SLOT_MINUTES) / 60
@@ -78,9 +87,16 @@ export function TimelineBoard({
   const trackWidth = windowHours * pxPerHour
   const windowEndMs = windowStartMs + windowHours * MS_PER_HOUR
 
+  const [scrollLeft, setScrollLeft] = useState(0)
   const [drag, setDrag] = useState<DragState | null>(null)
   const dragRef = useRef<DragState | null>(null)
   dragRef.current = drag
+
+  const deviceById = useMemo(() => {
+    const map = new Map<string, DeviceView>()
+    for (const v of devices) map.set(v.device.id, v)
+    return map
+  }, [devices])
 
   const ticks = useMemo(
     () => buildHourTicks(windowStartMs, windowHours, pxPerHour),
@@ -95,29 +111,29 @@ export function TimelineBoard({
     return list
   }, [windowStartMs, slotsCount])
 
-  const defaultTabSlotIdx = useMemo(() => {
-    if (nowMs >= windowStartMs && nowMs < windowEndMs) {
-      return Math.max(0, Math.min(slotsCount - 1, Math.floor((nowMs - windowStartMs) / SLOT_MS)))
-    }
-    return 0
-  }, [nowMs, windowStartMs, windowEndMs, slotsCount])
+  const initialTabCell = useMemo(
+    () => findInitialTabCell(devices, windowStartMs, windowHours, nowMs),
+    [devices, windowStartMs, windowHours, nowMs],
+  )
 
-  const [activeCell, setActiveCell] = useState<{ row: number; col: number }>({
-    row: 0,
-    col: defaultTabSlotIdx,
-  })
+  const [activeCell, setActiveCell] = useState<{ row: number; col: number } | null>(initialTabCell)
 
   useEffect(() => {
-    setActiveCell((prev) => ({
-      row: Math.max(0, Math.min(devices.length - 1, prev.row)),
-      col: Math.max(0, Math.min(slotsCount - 1, defaultTabSlotIdx)),
-    }))
-  }, [devices.length, slotsCount, defaultTabSlotIdx])
+    setActiveCell((prev) => {
+      if (prev && devices[prev.row]) {
+        const slotMs = windowStartMs + prev.col * SLOT_MS
+        if (prev.col >= 0 && prev.col < slotsCount && isSlotSelectable(devices[prev.row], slotMs, nowMs)) {
+          return prev
+        }
+      }
+      return initialTabCell
+    })
+  }, [devices, windowStartMs, slotsCount, nowMs, initialTabCell])
 
-  const cornerDayLabel = useMemo(() => {
-    const d = new Date(windowStartMs)
-    return `${d.getMonth() + 1}/${d.getDate()}`
-  }, [windowStartMs])
+  const visibleDateLabel = useMemo(
+    () => computeVisibleDateLabel(windowStartMs, scrollLeft, pxPerHour),
+    [windowStartMs, scrollLeft, pxPerHour],
+  )
 
   const nowInWindow = nowMs >= windowStartMs && nowMs <= windowEndMs
   const nowX = nowInWindow ? timeToX(nowMs, windowStartMs, pxPerHour) : null
@@ -126,7 +142,13 @@ export function TimelineBoard({
     const el = scrollRef.current
     if (!el || nowX === null) return
     const lead = compact ? Math.round(pxPerHour * 0.9) : pxPerHour * 3
-    el.scrollLeft = Math.max(0, nowX - lead)
+    const nextLeft = Math.max(0, nowX - lead)
+    programmaticScrollRef.current = true
+    el.scrollLeft = nextLeft
+    setScrollLeft(nextLeft)
+    window.requestAnimationFrame(() => {
+      programmaticScrollRef.current = false
+    })
   }, [nowX, compact, pxPerHour])
 
   useEffect(() => {
@@ -141,43 +163,56 @@ export function TimelineBoard({
     }
   }, [nowX, focusNowSignal, scrollToNow])
 
-  const handleTrackPointerDown = (e: PointerEvent<HTMLDivElement>, deviceId: string) => {
+  const handleScroll = () => {
+    const el = scrollRef.current
+    if (!el) return
+    setScrollLeft(el.scrollLeft)
+    if (!programmaticScrollRef.current) {
+      onUserPan()
+    }
+  }
+
+  const handleTrackPointerDown = (e: PointerEvent<HTMLDivElement>, view: DeviceView) => {
     // タッチ操作では横スクロールを優先する。ドラッグ範囲選択はマウス操作のみ行う。
     if (e.pointerType !== 'mouse' || e.button !== 0) return
     if ((e.target as HTMLElement).closest('[data-band="true"]')) return
     const rect = e.currentTarget.getBoundingClientRect()
     const slotMs = xToSlotMs(e.clientX - rect.left, windowStartMs, windowHours, pxPerHour)
+    if (!isSlotSelectable(view, slotMs, nowMs)) return
     e.currentTarget.setPointerCapture(e.pointerId)
     setDrag({
-      deviceId,
+      deviceId: view.device.id,
       anchorSlotMs: slotMs,
       currentSlotMs: slotMs,
       pointerId: e.pointerId,
     })
   }
 
-  const handleTrackPointerMove = (e: PointerEvent<HTMLDivElement>, deviceId: string) => {
+  const handleTrackPointerMove = (e: PointerEvent<HTMLDivElement>, view: DeviceView) => {
     const cur = dragRef.current
-    if (!cur || cur.deviceId !== deviceId || cur.pointerId !== e.pointerId) return
+    if (!cur || cur.deviceId !== view.device.id || cur.pointerId !== e.pointerId) return
     const rect = e.currentTarget.getBoundingClientRect()
-    const slotMs = xToSlotMs(e.clientX - rect.left, windowStartMs, windowHours, pxPerHour)
-    if (slotMs !== cur.currentSlotMs) {
-      setDrag({ ...cur, currentSlotMs: slotMs })
+    const rawSlotMs = xToSlotMs(e.clientX - rect.left, windowStartMs, windowHours, pxPerHour)
+    const clampedSlotMs = clampSlotRangeEnd(view, cur.anchorSlotMs, rawSlotMs, nowMs)
+    if (clampedSlotMs !== cur.currentSlotMs) {
+      setDrag({ ...cur, currentSlotMs: clampedSlotMs })
     }
   }
 
-  const handleTrackPointerUp = (e: PointerEvent<HTMLDivElement>, deviceId: string) => {
+  const handleTrackPointerUp = (e: PointerEvent<HTMLDivElement>, view: DeviceView) => {
     const cur = dragRef.current
-    if (!cur || cur.deviceId !== deviceId || cur.pointerId !== e.pointerId) return
+    if (!cur || cur.deviceId !== view.device.id || cur.pointerId !== e.pointerId) return
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId)
     }
     setDrag(null)
     if (cur.anchorSlotMs === cur.currentSlotMs) {
-      onPickRange(deviceId, cur.anchorSlotMs, defaultEndFromSlot(cur.anchorSlotMs))
+      const [startMs, endMs] = computeInitialBookingRange(view, cur.anchorSlotMs, nowMs)
+      onPickRange(view.device.id, startMs, endMs)
     } else {
-      const [startMs, endMs] = normalizeSlotRange(cur.anchorSlotMs, cur.currentSlotMs)
-      onPickRange(deviceId, startMs, endMs)
+      const [rawStart, rawEnd] = normalizeSlotRange(cur.anchorSlotMs, cur.currentSlotMs)
+      const [startMs] = computeInitialBookingRange(view, rawStart, nowMs)
+      onPickRange(view.device.id, startMs, Math.max(startMs + SLOT_MS, rawEnd))
     }
   }
 
@@ -188,45 +223,36 @@ export function TimelineBoard({
     }
   }
 
-  const moveFocus = (nextRow: number, nextCol: number) => {
-    const row = Math.max(0, Math.min(devices.length - 1, nextRow))
-    const col = Math.max(0, Math.min(slotsCount - 1, nextCol))
-    setActiveCell({ row, col })
-    const btn = slotButtonRefs.current.get(`${row}:${col}`)
-    if (btn) {
-      btn.focus()
-    }
-  }
-
   const handleSlotKeyDown = (
     e: KeyboardEvent<HTMLButtonElement>,
     rowIdx: number,
     colIdx: number,
-    deviceId: string,
+    view: DeviceView,
     slotMs: number,
   ) => {
-    switch (e.key) {
-      case 'ArrowRight':
-        e.preventDefault()
-        moveFocus(rowIdx, colIdx + 1)
-        break
-      case 'ArrowLeft':
-        e.preventDefault()
-        moveFocus(rowIdx, colIdx - 1)
-        break
-      case 'ArrowDown':
-        e.preventDefault()
-        moveFocus(rowIdx + 1, colIdx)
-        break
-      case 'ArrowUp':
-        e.preventDefault()
-        moveFocus(rowIdx - 1, colIdx)
-        break
-      case 'Enter':
-      case ' ':
-        e.preventDefault()
-        onPickRange(deviceId, slotMs, defaultEndFromSlot(slotMs))
-        break
+    const dirMap: Record<string, 'left' | 'right' | 'up' | 'down' | undefined> = {
+      ArrowRight: 'right',
+      ArrowLeft: 'left',
+      ArrowDown: 'down',
+      ArrowUp: 'up',
+    }
+    const dir = dirMap[e.key]
+    if (dir) {
+      e.preventDefault()
+      const next = findNextSelectableCell(devices, rowIdx, colIdx, dir, windowStartMs, windowHours, nowMs)
+      if (!next) return
+      setActiveCell(next)
+      const btn = slotButtonRefs.current.get(`${next.row}:${next.col}`)
+      if (btn) {
+        btn.focus()
+      }
+      return
+    }
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault()
+      if (!isSlotSelectable(view, slotMs, nowMs)) return
+      const [startMs, endMs] = computeInitialBookingRange(view, slotMs, nowMs)
+      onPickRange(view.device.id, startMs, endMs)
     }
   }
 
@@ -285,6 +311,7 @@ export function TimelineBoard({
       ref={scrollRef}
       className={`df-tl-scroll${drag ? ' df-tl-dragging' : ''}`}
       data-compact={compact ? 'true' : undefined}
+      onScroll={handleScroll}
       role="region"
       aria-label="デバイスの時間表"
     >
@@ -293,7 +320,7 @@ export function TimelineBoard({
         <div className="df-tl-header">
           <div className="df-tl-corner">
             <span className="df-tl-corner-label df-mono df-tabular">
-              {cornerDayLabel}
+              {visibleDateLabel}
             </span>
           </div>
           <div className="df-tl-axis" style={{ width: `${trackWidth}px` }}>
@@ -328,18 +355,20 @@ export function TimelineBoard({
             const hasWarn = device.needs_attention || hasHealthIssue
             const bands = buildDeviceBands(view, windowStartMs, windowHours, pxPerHour, nowMs)
 
-            const statusNotes: string[] = []
-            if (device.needs_attention) statusNotes.push('要確認')
-            if (hasHealthIssue) statusNotes.push(healthErrorLabel(device.health_error_kind))
-            if (device.disabled) statusNotes.push('貸出停止')
+            const statusNotes: Array<{ text: string; warn: boolean }> = []
+            if (device.needs_attention) statusNotes.push({ text: '要確認', warn: true })
+            if (hasHealthIssue) statusNotes.push({ text: healthErrorLabel(device.health_error_kind), warn: true })
+            if (device.disabled) statusNotes.push({ text: '貸出停止', warn: false })
 
             const dragPreview =
               drag && drag.deviceId === device.id
                 ? (() => {
                     const [s, e] = normalizeSlotRange(drag.anchorSlotMs, drag.currentSlotMs)
+                    const [startMs] = computeInitialBookingRange(view, s, nowMs)
+                    const endMs = Math.max(startMs + SLOT_MS, e)
                     const left = timeToX(s, windowStartMs, pxPerHour)
                     const width = timeToX(e, windowStartMs, pxPerHour) - left
-                    return { left, width, label: `${formatClock(s)}–${formatClock(e)}` }
+                    return { left, width, label: `${formatClock(startMs)}–${formatClock(endMs)}` }
                   })()
                 : null
 
@@ -361,8 +390,15 @@ export function TimelineBoard({
                     {heading.title}
                   </span>
                   {statusNotes.length > 0 ? (
-                    <span className={`df-tl-device-status${hasWarn ? ' df-tl-status-warn' : ''}`}>
-                      {statusNotes.join(' · ')}
+                    <span className="df-tl-device-statuses">
+                      {statusNotes.map((note) => (
+                        <span
+                          key={note.text}
+                          className={`df-tl-device-status${note.warn ? ' df-tl-status-warn' : ''}`}
+                        >
+                          {note.text}
+                        </span>
+                      ))}
                     </span>
                   ) : (
                     !compact &&
@@ -377,9 +413,9 @@ export function TimelineBoard({
                 <div
                   className="df-tl-track"
                   style={{ width: `${trackWidth}px` }}
-                  onPointerDown={(e) => handleTrackPointerDown(e, device.id)}
-                  onPointerMove={(e) => handleTrackPointerMove(e, device.id)}
-                  onPointerUp={(e) => handleTrackPointerUp(e, device.id)}
+                  onPointerDown={(e) => handleTrackPointerDown(e, view)}
+                  onPointerMove={(e) => handleTrackPointerMove(e, view)}
+                  onPointerUp={(e) => handleTrackPointerUp(e, view)}
                   onPointerCancel={handleTrackPointerCancel}
                 >
                   {/* 縦グリッド線（1 時間ごと・日付境界） */}
@@ -392,10 +428,13 @@ export function TimelineBoard({
                     />
                   ))}
 
-                  {/* 30 分スロット（キーボード操作とタップ予約の入口） */}
+                  {/* 30 分スロット（空きマスだけ操作可能） */}
                   <div className="df-tl-slots">
                     {slotTimes.map((slotMs, colIdx) => {
-                      const isTabTarget = activeCell.row === rowIdx && activeCell.col === colIdx
+                      const selectable = isSlotSelectable(view, slotMs, nowMs)
+                      const past = isSlotPast(slotMs, nowMs)
+                      const isTabTarget =
+                        selectable && activeCell !== null && activeCell.row === rowIdx && activeCell.col === colIdx
                       return (
                         <button
                           key={slotMs}
@@ -405,20 +444,30 @@ export function TimelineBoard({
                             else slotButtonRefs.current.delete(key)
                           }}
                           type="button"
+                          disabled={!selectable}
                           tabIndex={isTabTarget ? 0 : -1}
+                          data-past={past ? 'true' : undefined}
                           className="df-tl-slot"
                           style={{ width: `${slotWidth}px` }}
-                          aria-label={`${heading.title} ${formatShortDateTime(slotMs)} から予約`}
+                          aria-label={
+                            selectable
+                              ? `${heading.title} ${formatShortDateTime(slotMs)} から予約`
+                              : undefined
+                          }
+                          aria-hidden={selectable ? undefined : 'true'}
                           onFocus={() => setActiveCell({ row: rowIdx, col: colIdx })}
                           onKeyDown={(e) =>
-                            handleSlotKeyDown(e, rowIdx, colIdx, device.id, slotMs)
+                            handleSlotKeyDown(e, rowIdx, colIdx, view, slotMs)
                           }
                           onClick={(e) => {
+                            if (!selectable) return
                             // マウス操作は pointerup で処理済みのため detail===0（キーボード）またはタッチのみ開く
                             if (e.detail !== 0 && !compact && !window.matchMedia('(pointer: coarse)').matches) {
                               return
                             }
-                            onPickRange(device.id, slotMs, defaultEndFromSlot(slotMs))
+                            const currentView = deviceById.get(view.device.id) ?? view
+                            const [startMs, endMs] = computeInitialBookingRange(currentView, slotMs, nowMs)
+                            onPickRange(view.device.id, startMs, endMs)
                           }}
                         />
                       )

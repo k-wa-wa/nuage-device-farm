@@ -1,5 +1,5 @@
 /**
- * 時間の表（タイムライン）の座標計算・帯配置・時刻整形を行う純粋関数群。
+ * 時間の表（タイムライン）の座標計算・帯配置・時刻整形・操作判定を行う純粋関数群。
  */
 
 import type { DeviceView, Lease, Reservation } from './types'
@@ -51,6 +51,23 @@ export function computeDefaultWindowStart(nowMs: number): number {
 }
 
 /**
+ * 人が手動で横送りしていないとき、「今」を表示窓内に保ち続けるために窓をずらすべきか判定する。
+ */
+export function shouldFollowNowWindow(
+  windowStartMs: number,
+  windowHours: number,
+  nowMs: number,
+  userPanned: boolean,
+): boolean {
+  if (userPanned) return false
+  const windowEndMs = windowStartMs + windowHours * MS_PER_HOUR
+  // 左端から 2 時間未満、または右端から 12 時間未満になったら追従する
+  const minNow = windowStartMs + 2 * MS_PER_HOUR
+  const maxNow = windowEndMs - 12 * MS_PER_HOUR
+  return nowMs < minNow || nowMs > maxNow
+}
+
+/**
  * 表示窓内の時間（ms）を横位置（px）へ変換する。
  */
 export function timeToX(timeMs: number, windowStartMs: number, pxPerHour: number): number {
@@ -71,6 +88,217 @@ export function xToSlotMs(
   const rawIndex = Math.floor(x / slotWidth)
   const clamped = Math.max(0, Math.min(totalSlots - 1, rawIndex))
   return windowStartMs + clamped * SLOT_MS
+}
+
+/**
+ * 横スクロール位置から、表の左端に見えている時刻の日付ラベル（M/D）を返す。
+ */
+export function computeVisibleDateLabel(
+  windowStartMs: number,
+  scrollLeftPx: number,
+  pxPerHour: number,
+): string {
+  const safeScroll = Math.max(0, scrollLeftPx)
+  const safePx = pxPerHour > 0 ? pxPerHour : 64
+  const visibleStartMs = windowStartMs + (safeScroll / safePx) * MS_PER_HOUR
+  const d = new Date(visibleStartMs)
+  return `${d.getMonth() + 1}/${d.getDate()}`
+}
+
+/**
+ * スロット [slotMs, slotMs + SLOT_MS) が完全に過去かを判定する。
+ * 現在時刻を含む進行中のスロットは過去扱いしない。
+ */
+export function isSlotPast(slotMs: number, nowMs: number): boolean {
+  return slotMs + SLOT_MS <= nowMs
+}
+
+function intervalOverlaps(
+  aStart: number,
+  aEnd: number | null,
+  bStart: number,
+  bEnd: number | null,
+): boolean {
+  if (aEnd !== null && aEnd <= bStart) return false
+  if (bEnd !== null && bEnd <= aStart) return false
+  return true
+}
+
+/**
+ * 指定時間帯 [startMs, endMs) と重なる進行中の貸出（あれば）を返す。
+ * endMs が null の場合は「返すまで」（正の無限大）として扱う。
+ */
+export function findOverlappingLease(
+  view: DeviceView | undefined,
+  startMs: number,
+  endMs: number | null,
+): Lease | null {
+  if (!view?.active_lease || !Number.isFinite(startMs)) return null
+  if (endMs !== null && (!Number.isFinite(endMs) || endMs <= startMs)) return null
+  const leaseStart = Date.parse(view.active_lease.started_at)
+  const leaseEnd = Date.parse(view.active_lease.expires_at)
+  if (!Number.isFinite(leaseStart) || !Number.isFinite(leaseEnd)) return null
+  return intervalOverlaps(startMs, endMs, leaseStart, leaseEnd) ? view.active_lease : null
+}
+
+/**
+ * 指定スロットが進行中の貸出または未解除の予約と重なるかを判定する。
+ */
+export function isSlotOccupied(view: DeviceView, slotMs: number): boolean {
+  const slotEnd = slotMs + SLOT_MS
+  if (findOverlappingLease(view, slotMs, slotEnd)) {
+    return true
+  }
+  for (const res of view.reservations) {
+    if (res.released_at) continue
+    const rStart = Date.parse(res.starts_at)
+    if (!Number.isFinite(rStart)) continue
+    const rEnd = res.mode === 'until_released' || !res.ends_at ? null : Date.parse(res.ends_at)
+    if (rEnd !== null && !Number.isFinite(rEnd)) continue
+    if (intervalOverlaps(slotMs, slotEnd, rStart, rEnd)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * 指定スロットから新規予約を開始できるか（過去でなく、帯と重ならないか）を返す。
+ */
+export function isSlotSelectable(view: DeviceView, slotMs: number, nowMs: number): boolean {
+  return !isSlotPast(slotMs, nowMs) && !isSlotOccupied(view, slotMs)
+}
+
+/**
+ * スロットを押して新規予約を開くときの開始・終了時刻を決める。
+ * 現在時刻を含むスロットなら開始を現在時刻（分単位切り上げ）に合わせ、
+ * 終了は既定 +1 時間としつつ、直後の予約・貸出開始で止める。
+ */
+export function computeInitialBookingRange(
+  view: DeviceView,
+  slotMs: number,
+  nowMs: number,
+): [number, number] {
+  const minStart = Math.ceil(nowMs / MS_PER_MINUTE) * MS_PER_MINUTE
+  const startMs = slotMs < minStart && slotMs + SLOT_MS > nowMs ? minStart : slotMs
+  let endMs = startMs + MS_PER_HOUR
+
+  const nextStarts: number[] = []
+  if (view.active_lease) {
+    const lStart = Date.parse(view.active_lease.started_at)
+    if (Number.isFinite(lStart) && lStart > startMs) {
+      nextStarts.push(lStart)
+    }
+  }
+  for (const res of view.reservations) {
+    if (res.released_at) continue
+    const rStart = Date.parse(res.starts_at)
+    if (Number.isFinite(rStart) && rStart > startMs) {
+      nextStarts.push(rStart)
+    }
+  }
+  for (const nextStart of nextStarts) {
+    if (nextStart < endMs) {
+      endMs = nextStart
+    }
+  }
+  if (endMs <= startMs) {
+    endMs = Math.min(slotMs + SLOT_MS, startMs + SLOT_MS)
+  }
+  return [startMs, endMs]
+}
+
+/**
+ * ドラッグ選択の終了スロットを、過去・帯と重なる位置を越えない範囲へ制限する。
+ */
+export function clampSlotRangeEnd(
+  view: DeviceView,
+  anchorSlotMs: number,
+  currentSlotMs: number,
+  nowMs: number,
+): number {
+  if (currentSlotMs === anchorSlotMs) return anchorSlotMs
+  const step = currentSlotMs > anchorSlotMs ? SLOT_MS : -SLOT_MS
+  let lastValid = anchorSlotMs
+  for (let s = anchorSlotMs + step; step > 0 ? s <= currentSlotMs : s >= currentSlotMs; s += step) {
+    if (!isSlotSelectable(view, s, nowMs)) break
+    lastValid = s
+  }
+  return lastValid
+}
+
+/**
+ * 最初にキーボードフォーカス（tabIndex=0）を置くセルを決める。
+ * 各台の行で「今以降かつ空いている最初のスロット」を探す。
+ */
+export function findInitialTabCell(
+  devices: ReadonlyArray<DeviceView>,
+  windowStartMs: number,
+  windowHours: number,
+  nowMs: number,
+): { row: number; col: number } | null {
+  const slotsCount = (windowHours * 60) / SLOT_MINUTES
+  const startCol = Math.max(0, Math.min(slotsCount - 1, Math.floor((nowMs - windowStartMs) / SLOT_MS)))
+
+  for (let row = 0; row < devices.length; row++) {
+    for (let col = startCol; col < slotsCount; col++) {
+      const slotMs = windowStartMs + col * SLOT_MS
+      if (isSlotSelectable(devices[row], slotMs, nowMs)) {
+        return { row, col }
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * 矢印キー移動先の選択可能スロットを探す。見つからなければ null を返す。
+ */
+export function findNextSelectableCell(
+  devices: ReadonlyArray<DeviceView>,
+  rowIdx: number,
+  colIdx: number,
+  dir: 'left' | 'right' | 'up' | 'down',
+  windowStartMs: number,
+  windowHours: number,
+  nowMs: number,
+): { row: number; col: number } | null {
+  const slotsCount = (windowHours * 60) / SLOT_MINUTES
+  if (devices.length === 0 || slotsCount === 0) return null
+
+  if (dir === 'left' || dir === 'right') {
+    const view = devices[rowIdx]
+    if (!view) return null
+    const step = dir === 'right' ? 1 : -1
+    for (let col = colIdx + step; col >= 0 && col < slotsCount; col += step) {
+      const slotMs = windowStartMs + col * SLOT_MS
+      if (isSlotSelectable(view, slotMs, nowMs)) {
+        return { row: rowIdx, col }
+      }
+    }
+    return null
+  }
+
+  const rowStep = dir === 'down' ? 1 : -1
+  for (let row = rowIdx + rowStep; row >= 0 && row < devices.length; row += rowStep) {
+    const view = devices[row]
+    const sameColMs = windowStartMs + colIdx * SLOT_MS
+    if (isSlotSelectable(view, sameColMs, nowMs)) {
+      return { row, col: colIdx }
+    }
+    // 同じ列が塞がっていれば、近い左右の空きスロットを探す
+    for (let delta = 1; delta < slotsCount; delta++) {
+      const right = colIdx + delta
+      if (right < slotsCount && isSlotSelectable(view, windowStartMs + right * SLOT_MS, nowMs)) {
+        return { row, col: right }
+      }
+      const left = colIdx - delta
+      if (left >= 0 && isSlotSelectable(view, windowStartMs + left * SLOT_MS, nowMs)) {
+        return { row, col: left }
+      }
+    }
+  }
+  return null
 }
 
 export interface TimelineBand {

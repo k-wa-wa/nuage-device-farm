@@ -4,25 +4,35 @@ import type { DeviceView } from './types'
 import {
   buildDeviceBands,
   buildHourTicks,
+  clampSlotRangeEnd,
   computeDefaultWindowStart,
+  computeInitialBookingRange,
+  computeVisibleDateLabel,
   defaultEndFromSlot,
+  findInitialTabCell,
+  findNextSelectableCell,
+  findOverlappingLease,
   floorToHour,
   formatWindowRangeLabel,
+  isSlotOccupied,
+  isSlotPast,
+  isSlotSelectable,
   MS_PER_HOUR,
   MS_PER_MINUTE,
   normalizeSlotRange,
   NOW_LEAD_HOURS,
+  shouldFollowNowWindow,
   SLOT_MS,
   timeToX,
   xToSlotMs,
 } from './timeline'
 
-function makeDeviceView(overrides: Partial<DeviceView> = {}): DeviceView {
+function makeDeviceView(id = 'd1', overrides: Partial<DeviceView> = {}): DeviceView {
   return {
     device: {
-      id: 'd1',
-      name: 'vertfx-1',
-      hostname: 'vertfx-1.local',
+      id,
+      name: id,
+      hostname: `${id}.local`,
       device_type: 'raspberry-pi-5',
       tags: ['vertfx-pi'],
       network: 'lan',
@@ -61,11 +71,181 @@ describe('timeline coordinate helpers', () => {
     assert.equal(xToSlotMs(99999, start, 24, pxPerHour), start + 24 * MS_PER_HOUR - SLOT_MS)
   })
 
+  it('横スクロール位置に応じた左端の日付ラベルを返す', () => {
+    const start = new Date(2026, 11, 28, 21, 0, 0).getTime()
+    const pxPerHour = 88
+    assert.equal(computeVisibleDateLabel(start, 0, pxPerHour), '12/28')
+    assert.equal(computeVisibleDateLabel(start, 2 * pxPerHour, pxPerHour), '12/28')
+    assert.equal(computeVisibleDateLabel(start, 3 * pxPerHour, pxPerHour), '12/29')
+    assert.equal(computeVisibleDateLabel(start, 27 * pxPerHour, pxPerHour), '12/30')
+  })
+
+  it('手動スクロールしていない間だけ「今」を表示窓内に追従させる', () => {
+    const start = new Date(2026, 11, 28, 8, 0, 0).getTime()
+    assert.equal(shouldFollowNowWindow(start, 48, start + 10 * MS_PER_HOUR, false), false)
+    assert.equal(shouldFollowNowWindow(start, 48, start + 38 * MS_PER_HOUR, false), true)
+    assert.equal(shouldFollowNowWindow(start, 48, start + 38 * MS_PER_HOUR, true), false)
+    assert.equal(shouldFollowNowWindow(start, 48, start + 1 * MS_PER_HOUR, false), true)
+  })
+
   it('ドラッグ選択範囲の正規化で逆方向にも対応する', () => {
     const base = new Date(2026, 11, 28, 12, 0, 0).getTime()
     assert.deepEqual(normalizeSlotRange(base + SLOT_MS * 3, base), [base, base + SLOT_MS * 4])
     assert.deepEqual(normalizeSlotRange(base, base), [base, base + SLOT_MS])
     assert.equal(defaultEndFromSlot(base), base + MS_PER_HOUR)
+  })
+})
+
+describe('slot availability / overlap / keyboard helpers', () => {
+  const winStart = new Date(2026, 11, 28, 8, 0, 0).getTime()
+  const now = new Date(2026, 11, 28, 11, 20, 0).getTime()
+
+  it('過去スロットと使用中・予約スロットを判定する', () => {
+    const v1 = makeDeviceView('vertfx-1', {
+      state: 'leased',
+      active_lease: {
+        id: 'l1',
+        device_id: 'vertfx-1',
+        app: 'vertfx',
+        branch: 'feat/looper',
+        requested_tags: ['vertfx-pi'],
+        caller_spiffe_id: 'spiffe://nuage/host/atelier/device-farm',
+        status: 'active',
+        started_at: new Date(winStart + 2.5 * MS_PER_HOUR).toISOString(), // 10:30
+        last_activity_at: new Date(now).toISOString(),
+        expires_at: new Date(winStart + 4 * MS_PER_HOUR).toISOString(), // 12:00
+      },
+      reservations: [
+        {
+          id: 'r1',
+          device_id: 'vertfx-1',
+          reserved_by: 'sato',
+          note: '',
+          mode: 'window',
+          starts_at: new Date(winStart + 5 * MS_PER_HOUR).toISOString(), // 13:00
+          ends_at: new Date(winStart + 7 * MS_PER_HOUR).toISOString(), // 15:00
+          created_at: new Date(winStart).toISOString(),
+        },
+      ],
+    })
+    assert.equal(isSlotPast(winStart + 2.5 * MS_PER_HOUR, now), true) // 10:30-11:00
+    assert.equal(isSlotPast(winStart + 3 * MS_PER_HOUR, now), false) // 11:00-11:30
+    assert.equal(isSlotOccupied(v1, winStart + 3 * MS_PER_HOUR), true) // 貸出中
+    assert.equal(isSlotOccupied(v1, winStart + 4 * MS_PER_HOUR), false) // 12:00-12:30 空き
+    assert.equal(isSlotSelectable(v1, winStart + 3 * MS_PER_HOUR, now), false)
+    assert.equal(isSlotSelectable(v1, winStart + 4 * MS_PER_HOUR, now), true)
+    assert.equal(isSlotOccupied(v1, winStart + 5.5 * MS_PER_HOUR), true) // 予約中
+    assert.ok(findOverlappingLease(v1, winStart + 3 * MS_PER_HOUR, winStart + 4 * MS_PER_HOUR))
+    assert.equal(findOverlappingLease(v1, winStart + 4 * MS_PER_HOUR, winStart + 5 * MS_PER_HOUR), null)
+  })
+
+  it('初期フォーカスは帯と重なるマスを避けて最初の空きマスへ止まる', () => {
+    const v1 = makeDeviceView('vertfx-1', {
+      active_lease: {
+        id: 'l1',
+        device_id: 'vertfx-1',
+        app: 'vertfx',
+        branch: 'feat/looper',
+        requested_tags: ['vertfx-pi'],
+        caller_spiffe_id: 'spiffe://nuage/host/atelier/device-farm',
+        status: 'active',
+        started_at: new Date(winStart + 2 * MS_PER_HOUR).toISOString(), // 10:00
+        last_activity_at: new Date(now).toISOString(),
+        expires_at: new Date(winStart + 4 * MS_PER_HOUR).toISOString(), // 12:00
+      },
+    })
+    const initial = findInitialTabCell([v1], winStart, 24, now)
+    assert.deepEqual(initial, { row: 0, col: 8 }) // 12:00 (winStart + 4h)
+  })
+
+  it('矢印キー移動は使用中・予約・過去スロットを飛び越える', () => {
+    const v1 = makeDeviceView('vertfx-1', {
+      reservations: [
+        {
+          id: 'r1',
+          device_id: 'vertfx-1',
+          reserved_by: 'sato',
+          note: '',
+          mode: 'window',
+          starts_at: new Date(winStart + 5 * MS_PER_HOUR).toISOString(), // 13:00 (col 10)
+          ends_at: new Date(winStart + 6 * MS_PER_HOUR).toISOString(), // 14:00 (col 12)
+          created_at: new Date(winStart).toISOString(),
+        },
+      ],
+    })
+    const v2 = makeDeviceView('vertfx-2', {
+      reservations: [
+        {
+          id: 'r2',
+          device_id: 'vertfx-2',
+          reserved_by: 'k-wa-wa',
+          note: '',
+          mode: 'until_released',
+          starts_at: new Date(winStart + 2 * MS_PER_HOUR).toISOString(),
+          created_at: new Date(winStart).toISOString(),
+        },
+      ],
+    })
+    const v3 = makeDeviceView('vertfx-3')
+    const devs = [v1, v2, v3]
+
+    // 12:30 (col 9) から右へ → 13:00〜14:00 を飛ばして 14:00 (col 12)
+    assert.deepEqual(findNextSelectableCell(devs, 0, 9, 'right', winStart, 24, now), { row: 0, col: 12 })
+    // 11:00 (col 6) から左へ → 過去のみなので null
+    assert.equal(findNextSelectableCell(devs, 0, 6, 'left', winStart, 24, now), null)
+    // 12:30 (col 9) から下へ → v2 は返すまでで全埋まりのため v3 の col 9
+    assert.deepEqual(findNextSelectableCell(devs, 0, 9, 'down', winStart, 24, now), { row: 2, col: 9 })
+  })
+
+  it('予約の初期終了時刻を次の予約の開始で止め、現在スロットは開始を今に合わせる', () => {
+    const v1 = makeDeviceView('vertfx-1', {
+      reservations: [
+        {
+          id: 'r1',
+          device_id: 'vertfx-1',
+          reserved_by: 'sato',
+          note: '',
+          mode: 'window',
+          starts_at: new Date(winStart + 5 * MS_PER_HOUR).toISOString(), // 13:00
+          ends_at: new Date(winStart + 6 * MS_PER_HOUR).toISOString(), // 14:00
+          created_at: new Date(winStart).toISOString(),
+        },
+      ],
+    })
+    // 12:30 を押した場合、13:30 ではなく 13:00 で止まる
+    const [s1, e1] = computeInitialBookingRange(v1, winStart + 4.5 * MS_PER_HOUR, now)
+    assert.equal(s1, winStart + 4.5 * MS_PER_HOUR)
+    assert.equal(e1, winStart + 5 * MS_PER_HOUR)
+
+    // 現在時刻 11:20 を含む 11:00 スロットを押した場合、開始は 11:20・終了は 12:20
+    const [s2, e2] = computeInitialBookingRange(v1, winStart + 3 * MS_PER_HOUR, now)
+    assert.equal(s2, now)
+    assert.equal(e2, now + MS_PER_HOUR)
+  })
+
+  it('ドラッグ選択は帯や過去スロットを越えない', () => {
+    const v1 = makeDeviceView('vertfx-1', {
+      reservations: [
+        {
+          id: 'r1',
+          device_id: 'vertfx-1',
+          reserved_by: 'sato',
+          note: '',
+          mode: 'window',
+          starts_at: new Date(winStart + 5 * MS_PER_HOUR).toISOString(), // 13:00
+          ends_at: new Date(winStart + 6 * MS_PER_HOUR).toISOString(),
+          created_at: new Date(winStart).toISOString(),
+        },
+      ],
+    })
+    assert.equal(
+      clampSlotRangeEnd(v1, winStart + 4 * MS_PER_HOUR, winStart + 6 * MS_PER_HOUR, now),
+      winStart + 4.5 * MS_PER_HOUR,
+    )
+    assert.equal(
+      clampSlotRangeEnd(v1, winStart + 4 * MS_PER_HOUR, winStart + 1 * MS_PER_HOUR, now),
+      winStart + 3 * MS_PER_HOUR,
+    )
   })
 })
 
@@ -75,7 +255,7 @@ describe('buildDeviceBands', () => {
   const pxPerHour = 60
 
   it('使用中貸出は進行中部分（今以前）と延長可能な右端を持つ', () => {
-    const view = makeDeviceView({
+    const view = makeDeviceView('d1', {
       state: 'leased',
       active_lease: {
         id: 'lease-1',
@@ -102,7 +282,7 @@ describe('buildDeviceBands', () => {
   })
 
   it('返すまでの予約は表示窓の右端まで伸び openEnded=true になる', () => {
-    const view = makeDeviceView({
+    const view = makeDeviceView('d1', {
       state: 'reserved',
       reservations: [
         {
@@ -127,7 +307,7 @@ describe('buildDeviceBands', () => {
   })
 
   it('表示窓の外の予約と解除済み予約は出さない', () => {
-    const view = makeDeviceView({
+    const view = makeDeviceView('d1', {
       reservations: [
         {
           id: 'res-released',

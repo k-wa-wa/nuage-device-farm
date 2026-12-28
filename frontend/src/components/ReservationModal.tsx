@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Alert, Button, Modal, Segmented, SelectField, Stack, TextField } from '@nuage/ui'
 import { formatApiError } from '../api'
+import { findOverlappingLease } from '../timeline'
 import type { CreateReservationInput, DeviceView } from '../types'
 import { formatDeviceOptionLabel, resolveReservationModalTarget } from '../utils'
 
@@ -142,9 +143,25 @@ export function ReservationModal({
     suffixes,
   })
 
+  const selectedView = useMemo(
+    () => devices.find((v) => v.device.id === deviceId),
+    [devices, deviceId],
+  )
+
+  const overlappingLease = useMemo(() => {
+    const startMs = new Date(startsAt).getTime()
+    if (!Number.isFinite(startMs)) return null
+    if (mode === 'until_released') {
+      return findOverlappingLease(selectedView, startMs, null)
+    }
+    const endMs = new Date(endsAt).getTime()
+    if (!Number.isFinite(endMs) || endMs <= startMs) return null
+    return findOverlappingLease(selectedView, startMs, endMs)
+  }, [selectedView, startsAt, endsAt, mode])
+
   return (
     <Modal
-      open={open}
+      open
       onClose={onClose}
       closeDisabled={saving}
       title={title}
@@ -153,14 +170,28 @@ export function ReservationModal({
           <Button variant="secondary" onClick={onClose} disabled={saving}>
             キャンセル
           </Button>
-          <Button variant="primary" onClick={() => void handleSave()} loading={saving}>
-            予約する
+          <Button
+            variant={overlappingLease ? 'danger' : 'primary'}
+            onClick={() => void handleSave()}
+            loading={saving}
+          >
+            {overlappingLease ? '切断して予約する' : '予約する'}
           </Button>
         </>
       }
     >
       <Stack gap="md">
         {error && <Alert tone="warn">{error}</Alert>}
+
+        {overlappingLease && (
+          <Alert tone="warn">
+            <span className="df-confirm-text">
+              使用中の貸出（<strong>{overlappingLease.app}</strong> /{' '}
+              <span className="df-mono">{overlappingLease.branch}</span>
+              ）と重なっています。予約すると貸出が切断され、要確認になります。
+            </span>
+          </Alert>
+        )}
 
         {showDeviceSelect && (
           <SelectField

@@ -32,9 +32,11 @@ import { ReservationModal } from './components/ReservationModal'
 import { TimelineBoard } from './components/TimelineBoard'
 import {
   computeDefaultWindowStart,
+  formatShortDateTime,
   formatWindowRangeLabel,
   MS_PER_HOUR,
   SHIFT_HOURS,
+  shouldFollowNowWindow,
   WINDOW_HOURS,
 } from './timeline'
 import type {
@@ -70,6 +72,9 @@ function DeviceFarmMain() {
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [windowStartMs, setWindowStartMs] = useState(() => computeDefaultWindowStart(Date.now()))
   const [focusNowSignal, setFocusNowSignal] = useState(0)
+  const userPannedRef = useRef(false)
+  const windowStartRef = useRef(windowStartMs)
+  windowStartRef.current = windowStartMs
 
   const [deviceDetailId, setDeviceDetailId] = useState<string | null>(null)
   const [leaseDetail, setLeaseDetail] = useState<{ deviceTitle: string; lease: Lease } | null>(null)
@@ -93,6 +98,13 @@ function DeviceFarmMain() {
     activeReservations: number
   } | null>(null)
   const [disableConfirm, setDisableConfirm] = useState<DeviceView | null>(null)
+  const [reservationConfirm, setReservationConfirm] = useState<{
+    id: string
+    title: string
+    reservedBy: string
+    mode: 'window' | 'until_released'
+    periodText: string
+  } | null>(null)
   const [queueConfirm, setQueueConfirm] = useState<{
     id: string
     app: string
@@ -138,7 +150,12 @@ function DeviceFarmMain() {
       void loadAll(false)
     }, 10000)
     const clockTimer = window.setInterval(() => {
-      setNowMs(Date.now())
+      const current = Date.now()
+      setNowMs(current)
+      if (shouldFollowNowWindow(windowStartRef.current, WINDOW_HOURS, current, userPannedRef.current)) {
+        setWindowStartMs(computeDefaultWindowStart(current))
+        setFocusNowSignal((n) => n + 1)
+      }
     }, 60000)
     return () => {
       window.clearInterval(dataTimer)
@@ -170,10 +187,12 @@ function DeviceFarmMain() {
   const registeredHostnames = useMemo(() => devices.map((v) => v.device.hostname), [devices])
 
   const handleShiftWindow = (deltaHours: number) => {
+    userPannedRef.current = true
     setWindowStartMs((prev) => prev + deltaHours * MS_PER_HOUR)
   }
 
   const handleGoNow = () => {
+    userPannedRef.current = false
     const current = Date.now()
     setNowMs(current)
     setWindowStartMs(computeDefaultWindowStart(current))
@@ -288,6 +307,7 @@ function DeviceFarmMain() {
     setBusy(key, true)
     try {
       await releaseReservation(id)
+      setReservationConfirm(null)
       setReservationDetail(null)
       toast('予約を終了しました。', 'success')
       await loadAll(false)
@@ -311,8 +331,8 @@ function DeviceFarmMain() {
   const disableBusy = disableConfirm
     ? Boolean(busyKeys[`toggle:${disableConfirm.device.id}`])
     : false
-  const resDetailBusy = reservationDetail
-    ? Boolean(busyKeys[`res:${reservationDetail.reservation.id}`])
+  const resConfirmBusy = reservationConfirm
+    ? Boolean(busyKeys[`res:${reservationConfirm.id}`])
     : false
   const queueConfirmBusy = queueConfirm ? Boolean(busyKeys[`queue:${queueConfirm.id}`]) : false
 
@@ -388,6 +408,9 @@ function DeviceFarmMain() {
                 windowHours={WINDOW_HOURS}
                 nowMs={nowMs}
                 focusNowSignal={focusNowSignal}
+                onUserPan={() => {
+                  userPannedRef.current = true
+                }}
                 onSelectDevice={(view) => setDeviceDetailId(view.device.id)}
                 onSelectLease={(view, lease) => {
                   const heading = formatDeviceHeading(view.device.name, view.device.hostname, suffixes)
@@ -488,9 +511,22 @@ function DeviceFarmMain() {
         <ReservationDetailModal
           deviceTitle={reservationDetail.deviceTitle}
           reservation={reservationDetail.reservation}
-          busy={resDetailBusy}
+          busy={Boolean(busyKeys[`res:${reservationDetail.reservation.id}`])}
           onClose={() => setReservationDetail(null)}
-          onRequestRelease={() => void handleReleaseReservation(reservationDetail.reservation.id)}
+          onRequestRelease={() => {
+            const r = reservationDetail.reservation
+            const periodText = `${formatShortDateTime(r.starts_at)} – ${
+              r.mode === 'until_released' ? '返すまで' : formatShortDateTime(r.ends_at)
+            }`
+            setReservationDetail(null)
+            setReservationConfirm({
+              id: r.id,
+              title: reservationDetail.deviceTitle,
+              reservedBy: r.reserved_by,
+              mode: r.mode,
+              periodText,
+            })
+          }}
         />
       )}
 
@@ -584,6 +620,42 @@ function DeviceFarmMain() {
               )}
             </span>
           </Alert>
+        </Modal>
+      )}
+
+      {reservationConfirm && (
+        <Modal
+          open
+          onClose={() => setReservationConfirm(null)}
+          closeDisabled={resConfirmBusy}
+          title={
+            reservationConfirm.mode === 'until_released'
+              ? '予約を終了しますか？'
+              : '予約を取り消しますか？'
+          }
+          footer={
+            <>
+              <Button
+                variant="secondary"
+                disabled={resConfirmBusy}
+                onClick={() => setReservationConfirm(null)}
+              >
+                キャンセル
+              </Button>
+              <Button
+                variant="danger"
+                loading={resConfirmBusy}
+                onClick={() => void handleReleaseReservation(reservationConfirm.id)}
+              >
+                {reservationConfirm.mode === 'until_released' ? '終了する' : '取り消す'}
+              </Button>
+            </>
+          }
+        >
+          <div className="df-confirm-text df-muted df-tabular">
+            {reservationConfirm.title} ／ {reservationConfirm.reservedBy} ／{' '}
+            {reservationConfirm.periodText}
+          </div>
         </Modal>
       )}
 
