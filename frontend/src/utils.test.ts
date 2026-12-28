@@ -4,6 +4,7 @@ import { ApiError, formatApiError } from './api'
 import {
   formatDeviceHeading,
   formatDeviceOptionLabel,
+  formatTimelineDeviceName,
   normalizeTag,
   resolveHostInputState,
   resolveReservationModalTarget,
@@ -96,6 +97,30 @@ describe('formatDeviceHeading / formatDeviceOptionLabel', () => {
       formatDeviceOptionLabel('offline-pi', 'missing-pi.local'),
       'offline-pi (missing-pi.local)',
     )
+  })
+})
+
+describe('formatTimelineDeviceName', () => {
+  it('時間の表では許可接尾辞（.local）を省く', () => {
+    assert.deepEqual(formatTimelineDeviceName('vertfx-bench-1', 'vertfx-bench-1.local'), {
+      text: 'vertfx-bench-1',
+      isHostname: true,
+    })
+    assert.deepEqual(formatTimelineDeviceName('', 'vertfx-bench-2.local'), {
+      text: 'vertfx-bench-2',
+      isHostname: true,
+    })
+    assert.deepEqual(formatTimelineDeviceName('vertfx-bench-1.local', 'vertfx-bench-1.local'), {
+      text: 'vertfx-bench-1',
+      isHostname: true,
+    })
+  })
+
+  it('別名が付いているときは別名をそのまま返す', () => {
+    assert.deepEqual(formatTimelineDeviceName('offline-pi', 'missing-pi.local'), {
+      text: 'offline-pi',
+      isHostname: false,
+    })
   })
 })
 

@@ -5,6 +5,7 @@ import {
   buildDeviceBands,
   buildHourTicks,
   clampSlotRangeEnd,
+  classifyLeaseOverlap,
   computeDefaultWindowStart,
   computeInitialBookingRange,
   computeVisibleDateLabel,
@@ -80,12 +81,67 @@ describe('timeline coordinate helpers', () => {
     assert.equal(computeVisibleDateLabel(start, 27 * pxPerHour, pxPerHour), '12/30')
   })
 
-  it('手動スクロールしていない間だけ「今」を表示窓内に追従させる', () => {
+  it('手動スクロールしていない間だけ、390px と 1440px の表示幅で「今」が見えるように追従させる', () => {
     const start = new Date(2026, 11, 28, 8, 0, 0).getTime()
-    assert.equal(shouldFollowNowWindow(start, 48, start + 10 * MS_PER_HOUR, false), false)
+
+    // 390px 相当（ラベル 128px、トラック幅 262px、88px/h、初期 lead = 79px）
+    const spPxPerHour = 88
+    const spViewport = {
+      scrollLeftPx: (3 * spPxPerHour) - Math.round(spPxPerHour * 0.9), // 11:00 が左から 79px
+      viewportTrackWidthPx: 262,
+      pxPerHour: spPxPerHour,
+    }
+    // 11:00 時点では画面内に収まっている
+    assert.equal(shouldFollowNowWindow(start, 48, start + 3 * MS_PER_HOUR, false, spViewport), false)
+    // 12:30 時点では右端マージンに入り追従が必要になる（画面外へ出る前）
+    assert.equal(shouldFollowNowWindow(start, 48, start + 4.5 * MS_PER_HOUR, false, spViewport), true)
+    // 人が手動で送った後は追従しない
+    assert.equal(shouldFollowNowWindow(start, 48, start + 4.5 * MS_PER_HOUR, true, spViewport), false)
+    assert.equal(shouldFollowNowWindow(start, 48, start + 38 * MS_PER_HOUR, true, spViewport), false)
+
+    // 1440px 相当（ラベル 220px、トラック幅 1220px、64px/h、初期 lead = 192px）
+    const pcPxPerHour = 64
+    const pcViewport = {
+      scrollLeftPx: 0, // 08:00 が左端、27:04 付近が右端
+      viewportTrackWidthPx: 1220,
+      pxPerHour: pcPxPerHour,
+    }
+    // 11:00 時点では画面内
+    assert.equal(shouldFollowNowWindow(start, 48, start + 3 * MS_PER_HOUR, false, pcViewport), false)
+    // 26:30（start + 18.5h）時点では右端マージンに入り追従が必要になる
+    assert.equal(shouldFollowNowWindow(start, 48, start + 18.5 * MS_PER_HOUR, false, pcViewport), true)
+    // 人が手動で送った後は追従しない
+    assert.equal(shouldFollowNowWindow(start, 48, start + 18.5 * MS_PER_HOUR, true, pcViewport), false)
+
+    // 左端を過ぎているときも追従する
+    assert.equal(shouldFollowNowWindow(start, 48, start + 1 * MS_PER_HOUR, false, spViewport), true)
+    // 48h 表示窓の端に近い場合も追従する（viewport 未指定）
     assert.equal(shouldFollowNowWindow(start, 48, start + 38 * MS_PER_HOUR, false), true)
-    assert.equal(shouldFollowNowWindow(start, 48, start + 38 * MS_PER_HOUR, true), false)
-    assert.equal(shouldFollowNowWindow(start, 48, start + 1 * MS_PER_HOUR, false), true)
+  })
+
+  it('使用中の貸出と予約の重なりを、即時切断と期限短縮に分類する', () => {
+    const start = new Date(2026, 11, 28, 10, 0, 0).getTime()
+    const now = new Date(2026, 11, 28, 11, 0, 0).getTime()
+    const v = makeDeviceView('vertfx-1', {
+      state: 'leased',
+      active_lease: {
+        id: 'l1',
+        device_id: 'vertfx-1',
+        app: 'vertfx',
+        branch: 'feat/looper',
+        requested_tags: ['vertfx-pi'],
+        caller_spiffe_id: 'spiffe://nuage/host/atelier/device-farm',
+        status: 'active',
+        started_at: new Date(start).toISOString(),
+        last_activity_at: new Date(now).toISOString(),
+        expires_at: new Date(now + 3 * MS_PER_HOUR).toISOString(), // 14:00
+      },
+    })
+    assert.equal(classifyLeaseOverlap(v, now, now + MS_PER_HOUR, now)?.kind, 'immediate')
+    assert.equal(classifyLeaseOverlap(v, now - 10 * MS_PER_MINUTE, null, now)?.kind, 'immediate')
+    assert.equal(classifyLeaseOverlap(v, now + MS_PER_HOUR, now + 2 * MS_PER_HOUR, now)?.kind, 'shorten')
+    assert.equal(classifyLeaseOverlap(v, now + MS_PER_HOUR, null, now)?.kind, 'shorten')
+    assert.equal(classifyLeaseOverlap(v, now + 3 * MS_PER_HOUR, now + 4 * MS_PER_HOUR, now), null)
   })
 
   it('ドラッグ選択範囲の正規化で逆方向にも対応する', () => {

@@ -63,6 +63,27 @@ export function formatDeviceHeading(
 }
 
 /**
+ * 時間の表の左列に出す短い台名。どの台にも付く許可接尾辞（`.local` 等）は省く。
+ */
+export function formatTimelineDeviceName(
+  name: string,
+  hostname: string,
+  suffixes?: string[],
+): { text: string; isHostname: boolean } {
+  const cleanName = name.trim()
+  const cleanHost = hostname.trim()
+  const { label } = splitHostname(cleanHost, suffixes)
+  if (
+    !cleanName ||
+    cleanName.toLowerCase() === label.toLowerCase() ||
+    cleanName.toLowerCase() === cleanHost.toLowerCase()
+  ) {
+    return { text: label || cleanHost, isHostname: true }
+  }
+  return { text: cleanName, isHostname: false }
+}
+
+/**
  * Select の option などに使う 1 行のデバイス表示名。
  */
 export function formatDeviceOptionLabel(

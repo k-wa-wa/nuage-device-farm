@@ -29,14 +29,13 @@ import { LeaseDetailModal, ReservationDetailModal } from './components/BandDetai
 import { DeviceDetailModal } from './components/DeviceDetailModal'
 import { DeviceFormModal } from './components/DeviceFormModal'
 import { ReservationModal } from './components/ReservationModal'
-import { TimelineBoard } from './components/TimelineBoard'
+import { TimelineBoard, type FocusAfterBookingTarget } from './components/TimelineBoard'
 import {
   computeDefaultWindowStart,
   formatShortDateTime,
   formatWindowRangeLabel,
   MS_PER_HOUR,
   SHIFT_HOURS,
-  shouldFollowNowWindow,
   WINDOW_HOURS,
 } from './timeline'
 import type {
@@ -72,9 +71,8 @@ function DeviceFarmMain() {
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [windowStartMs, setWindowStartMs] = useState(() => computeDefaultWindowStart(Date.now()))
   const [focusNowSignal, setFocusNowSignal] = useState(0)
-  const userPannedRef = useRef(false)
-  const windowStartRef = useRef(windowStartMs)
-  windowStartRef.current = windowStartMs
+  const [userPanned, setUserPanned] = useState(false)
+  const [focusAfterBooking, setFocusAfterBooking] = useState<FocusAfterBookingTarget | null>(null)
 
   const [deviceDetailId, setDeviceDetailId] = useState<string | null>(null)
   const [leaseDetail, setLeaseDetail] = useState<{ deviceTitle: string; lease: Lease } | null>(null)
@@ -150,12 +148,7 @@ function DeviceFarmMain() {
       void loadAll(false)
     }, 10000)
     const clockTimer = window.setInterval(() => {
-      const current = Date.now()
-      setNowMs(current)
-      if (shouldFollowNowWindow(windowStartRef.current, WINDOW_HOURS, current, userPannedRef.current)) {
-        setWindowStartMs(computeDefaultWindowStart(current))
-        setFocusNowSignal((n) => n + 1)
-      }
+      setNowMs(Date.now())
     }, 60000)
     return () => {
       window.clearInterval(dataTimer)
@@ -187,17 +180,30 @@ function DeviceFarmMain() {
   const registeredHostnames = useMemo(() => devices.map((v) => v.device.hostname), [devices])
 
   const handleShiftWindow = (deltaHours: number) => {
-    userPannedRef.current = true
+    setUserPanned(true)
     setWindowStartMs((prev) => prev + deltaHours * MS_PER_HOUR)
   }
 
   const handleGoNow = () => {
-    userPannedRef.current = false
+    setUserPanned(false)
     const current = Date.now()
     setNowMs(current)
     setWindowStartMs(computeDefaultWindowStart(current))
     setFocusNowSignal((n) => n + 1)
   }
+
+  const handleFollowNowWindow = useCallback((currentMs: number) => {
+    setWindowStartMs(computeDefaultWindowStart(currentMs))
+    setFocusNowSignal((n) => n + 1)
+  }, [])
+
+  const handleUserPan = useCallback(() => {
+    setUserPanned(true)
+  }, [])
+
+  const handleConsumeFocusAfterBooking = useCallback(() => {
+    setFocusAfterBooking(null)
+  }, [])
 
   const handleSaveDevice = async (input: DeviceInput) => {
     if (deviceModal?.mode === 'edit' && deviceModal.device) {
@@ -211,7 +217,12 @@ function DeviceFarmMain() {
   }
 
   const handleCreateReservation = async (input: CreateReservationInput) => {
-    await createReservation(input)
+    const created = await createReservation(input)
+    setFocusAfterBooking({
+      deviceId: created.device_id,
+      reservationId: created.id,
+      startMs: Date.parse(created.starts_at),
+    })
     toast('予約しました。', 'success')
     await loadAll(false)
   }
@@ -336,6 +347,17 @@ function DeviceFarmMain() {
     : false
   const queueConfirmBusy = queueConfirm ? Boolean(busyKeys[`queue:${queueConfirm.id}`]) : false
 
+  const anyModalOpen =
+    deviceDetailView !== null ||
+    leaseDetail !== null ||
+    reservationDetail !== null ||
+    deviceModal !== null ||
+    reservationModal !== null ||
+    deleteConfirm !== null ||
+    disableConfirm !== null ||
+    reservationConfirm !== null ||
+    queueConfirm !== null
+
   const rangeLabel = useMemo(
     () => formatWindowRangeLabel(windowStartMs, WINDOW_HOURS),
     [windowStartMs],
@@ -408,9 +430,12 @@ function DeviceFarmMain() {
                 windowHours={WINDOW_HOURS}
                 nowMs={nowMs}
                 focusNowSignal={focusNowSignal}
-                onUserPan={() => {
-                  userPannedRef.current = true
-                }}
+                userPanned={userPanned}
+                modalOpen={anyModalOpen}
+                focusAfterBooking={focusAfterBooking}
+                onConsumeFocusAfterBooking={handleConsumeFocusAfterBooking}
+                onFollowNowWindow={handleFollowNowWindow}
+                onUserPan={handleUserPan}
                 onSelectDevice={(view) => setDeviceDetailId(view.device.id)}
                 onSelectLease={(view, lease) => {
                   const heading = formatDeviceHeading(view.device.name, view.device.hostname, suffixes)

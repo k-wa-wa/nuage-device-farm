@@ -51,20 +51,37 @@ export function computeDefaultWindowStart(nowMs: number): number {
 }
 
 /**
- * 人が手動で横送りしていないとき、「今」を表示窓内に保ち続けるために窓をずらすべきか判定する。
+ * 人が手動で横送りしていないとき、「今」を表示窓と可視幅の中に保ち続けるために窓をずらすべきか判定する。
  */
 export function shouldFollowNowWindow(
   windowStartMs: number,
   windowHours: number,
   nowMs: number,
   userPanned: boolean,
+  viewport?: {
+    scrollLeftPx: number
+    viewportTrackWidthPx: number
+    pxPerHour: number
+  },
 ): boolean {
   if (userPanned) return false
   const windowEndMs = windowStartMs + windowHours * MS_PER_HOUR
   // 左端から 2 時間未満、または右端から 12 時間未満になったら追従する
   const minNow = windowStartMs + 2 * MS_PER_HOUR
   const maxNow = windowEndMs - 12 * MS_PER_HOUR
-  return nowMs < minNow || nowMs > maxNow
+  if (nowMs < minNow || nowMs > maxNow) return true
+
+  if (viewport && viewport.viewportTrackWidthPx > 0 && viewport.pxPerHour > 0) {
+    const nowX = timeToX(nowMs, windowStartMs, viewport.pxPerHour)
+    const visStart = viewport.scrollLeftPx
+    const visEnd = viewport.scrollLeftPx + viewport.viewportTrackWidthPx
+    const rightMargin = Math.min(viewport.pxPerHour * 1.0, viewport.viewportTrackWidthPx * 0.25)
+    const leftMargin = Math.min(viewport.pxPerHour * 0.5, viewport.viewportTrackWidthPx * 0.1)
+    if (nowX < visStart + leftMargin || nowX > visEnd - rightMargin) {
+      return true
+    }
+  }
+  return false
 }
 
 /**
@@ -139,6 +156,25 @@ export function findOverlappingLease(
   const leaseEnd = Date.parse(view.active_lease.expires_at)
   if (!Number.isFinite(leaseStart) || !Number.isFinite(leaseEnd)) return null
   return intervalOverlaps(startMs, endMs, leaseStart, leaseEnd) ? view.active_lease : null
+}
+
+export type LeaseOverlapKind = 'immediate' | 'shorten'
+
+/**
+ * 指定時間帯 [startMs, endMs) と重なる進行中の貸出を、即時切断（immediate）か期限短縮（shorten）かに分類する。
+ */
+export function classifyLeaseOverlap(
+  view: DeviceView | undefined,
+  startMs: number,
+  endMs: number | null,
+  nowMs: number,
+): { lease: Lease; kind: LeaseOverlapKind } | null {
+  const lease = findOverlappingLease(view, startMs, endMs)
+  if (!lease) return null
+  return {
+    lease,
+    kind: startMs <= nowMs ? 'immediate' : 'shorten',
+  }
 }
 
 /**

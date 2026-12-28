@@ -41,7 +41,6 @@ export function LeaseDetailModal({ deviceTitle, lease, onClose }: LeaseDetailMod
             <dd className="df-mono df-tabular">{formatShortDateTime(lease.expires_at)}</dd>
           </div>
         </dl>
-        <div className="df-muted">通信が続いている間は期限が自動で延びます。</div>
       </Stack>
     </Modal>
   )

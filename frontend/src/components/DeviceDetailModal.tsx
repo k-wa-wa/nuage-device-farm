@@ -109,12 +109,16 @@ export function DeviceDetailModal({
       <Stack gap="md">
         {heading.subtitle && <div className="df-mono df-muted">{heading.subtitle}</div>}
 
-        {device.needs_attention && (
-          <Alert tone="warn" title="要確認">
-            {formatUiMessage(device.attention_reason) ||
-              '前回の貸出が正常に返却されていません。'}
-          </Alert>
-        )}
+        {device.needs_attention && (() => {
+          const reason = formatUiMessage(device.attention_reason)
+          return reason ? (
+            <Alert tone="warn" title="要確認">
+              {reason}
+            </Alert>
+          ) : (
+            <Alert tone="warn">要確認</Alert>
+          )
+        })()}
 
         {hasHealthIssue && (
           <Alert tone="warn">{healthErrorLabel(device.health_error_kind)}</Alert>

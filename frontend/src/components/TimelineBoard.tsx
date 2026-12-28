@@ -14,6 +14,7 @@ import {
   isSlotSelectable,
   MS_PER_HOUR,
   normalizeSlotRange,
+  shouldFollowNowWindow,
   SLOT_MINUTES,
   SLOT_MS,
   timeToX,
@@ -21,8 +22,14 @@ import {
   type TimelineBand,
 } from '../timeline'
 import type { DeviceView, Lease, Reservation } from '../types'
-import { formatDeviceHeading } from '../utils'
+import { formatDeviceHeading, formatTimelineDeviceName } from '../utils'
 import { healthErrorLabel } from './DeviceDetailModal'
+
+export interface FocusAfterBookingTarget {
+  deviceId: string
+  reservationId?: string
+  startMs: number
+}
 
 interface TimelineBoardProps {
   devices: DeviceView[]
@@ -31,6 +38,11 @@ interface TimelineBoardProps {
   windowHours: number
   nowMs: number
   focusNowSignal: number
+  userPanned: boolean
+  modalOpen: boolean
+  focusAfterBooking: FocusAfterBookingTarget | null
+  onConsumeFocusAfterBooking: () => void
+  onFollowNowWindow: (nowMs: number) => void
   onUserPan: () => void
   onSelectDevice: (view: DeviceView) => void
   onSelectLease: (view: DeviceView, lease: Lease) => void
@@ -67,6 +79,11 @@ export function TimelineBoard({
   windowHours,
   nowMs,
   focusNowSignal,
+  userPanned,
+  modalOpen,
+  focusAfterBooking,
+  onConsumeFocusAfterBooking,
+  onFollowNowWindow,
   onUserPan,
   onSelectDevice,
   onSelectLease,
@@ -76,10 +93,21 @@ export function TimelineBoard({
 }: TimelineBoardProps) {
   const compact = useIsCompactViewport()
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const cornerRef = useRef<HTMLDivElement | null>(null)
   const slotButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
+  const deviceButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
   const didInitialScrollRef = useRef(false)
   const lastFocusSignalRef = useRef(focusNowSignal)
   const programmaticScrollRef = useRef(false)
+  const expectedScrollLeftRef = useRef<number | null>(null)
+  const savedScrollLeftRef = useRef<number | null>(null)
+  const prevModalOpenRef = useRef(modalOpen)
+  const lastTriggerRef = useRef<{
+    el: HTMLElement | null
+    deviceId: string | null
+    rowIdx: number
+    colIdx: number | null
+  } | null>(null)
 
   const pxPerHour = compact ? 88 : 64
   const slotWidth = (pxPerHour * SLOT_MINUTES) / 60
@@ -138,18 +166,97 @@ export function TimelineBoard({
   const nowInWindow = nowMs >= windowStartMs && nowMs <= windowEndMs
   const nowX = nowInWindow ? timeToX(nowMs, windowStartMs, pxPerHour) : null
 
+  const getLabelColWidth = useCallback((): number => {
+    const corner = cornerRef.current
+    if (corner) return corner.getBoundingClientRect().width
+    return compact ? 128 : 220
+  }, [compact])
+
+  const applyProgrammaticScroll = useCallback((nextLeft: number) => {
+    const el = scrollRef.current
+    if (!el) return
+    const clamped = Math.max(0, nextLeft)
+    programmaticScrollRef.current = true
+    expectedScrollLeftRef.current = clamped
+    el.scrollLeft = clamped
+    setScrollLeft(clamped)
+    window.requestAnimationFrame(() => {
+      programmaticScrollRef.current = false
+      if (expectedScrollLeftRef.current !== null && Math.abs(el.scrollLeft - expectedScrollLeftRef.current) <= 2) {
+        expectedScrollLeftRef.current = null
+      }
+    })
+  }, [])
+
   const scrollToNow = useCallback(() => {
     const el = scrollRef.current
     if (!el || nowX === null) return
     const lead = compact ? Math.round(pxPerHour * 0.9) : pxPerHour * 3
-    const nextLeft = Math.max(0, nowX - lead)
-    programmaticScrollRef.current = true
-    el.scrollLeft = nextLeft
-    setScrollLeft(nextLeft)
-    window.requestAnimationFrame(() => {
-      programmaticScrollRef.current = false
-    })
-  }, [nowX, compact, pxPerHour])
+    applyProgrammaticScroll(nowX - lead)
+  }, [nowX, compact, pxPerHour, applyProgrammaticScroll])
+
+  const captureBeforeOpen = useCallback(
+    (
+      trigger: HTMLElement | null,
+      info?: { deviceId?: string | null; rowIdx?: number; colIdx?: number | null },
+    ) => {
+      const el = scrollRef.current
+      if (el) {
+        savedScrollLeftRef.current = el.scrollLeft
+      }
+      lastTriggerRef.current = {
+        el: trigger,
+        deviceId: info?.deviceId ?? null,
+        rowIdx: info?.rowIdx ?? -1,
+        colIdx: info?.colIdx ?? null,
+      }
+      // @nuage/ui の Modal は閉鎖時に previousActive.focus() を preventScroll なしで呼ぶため、
+      // 表内要素のフォーカスをいったん外し、閉鎖時に自前で preventScroll: true で戻す。
+      if (trigger && document.activeElement === trigger) {
+        trigger.blur()
+      } else if (
+        el &&
+        document.activeElement instanceof HTMLElement &&
+        el.contains(document.activeElement)
+      ) {
+        document.activeElement.blur()
+      }
+    },
+    [],
+  )
+
+  const focusFallbackInRow = useCallback(
+    (deviceId: string | null, preferredCol: number | null) => {
+      const el = scrollRef.current
+      if (!el) return
+      if (deviceId !== null) {
+        const rowIdx = devices.findIndex((v) => v.device.id === deviceId)
+        if (rowIdx >= 0) {
+          const view = devices[rowIdx]
+          const startCol =
+            preferredCol !== null && preferredCol >= 0 && preferredCol < slotsCount
+              ? preferredCol
+              : Math.max(0, Math.min(slotsCount - 1, Math.floor((nowMs - windowStartMs) / SLOT_MS)))
+          for (let col = startCol; col < slotsCount; col++) {
+            const slotMs = windowStartMs + col * SLOT_MS
+            if (isSlotSelectable(view, slotMs, nowMs)) {
+              const slotBtn = slotButtonRefs.current.get(`${rowIdx}:${col}`)
+              if (slotBtn && !slotBtn.disabled) {
+                setActiveCell({ row: rowIdx, col })
+                slotBtn.focus({ preventScroll: true })
+                return
+              }
+            }
+          }
+        }
+        const devBtn = deviceButtonRefs.current.get(deviceId)
+        if (devBtn && devBtn.isConnected) {
+          devBtn.focus({ preventScroll: true })
+        }
+      }
+    },
+    [devices, slotsCount, nowMs, windowStartMs],
+  )
 
   useEffect(() => {
     if (!didInitialScrollRef.current && nowX !== null) {
@@ -163,14 +270,115 @@ export function TimelineBoard({
     }
   }, [nowX, focusNowSignal, scrollToNow])
 
+  // 開いたまま時刻が進んだとき、人が手動で送っていなければ「今」が可視幅から外れる前に追従させる。
+  useEffect(() => {
+    if (!didInitialScrollRef.current || userPanned || modalOpen) return
+    const el = scrollRef.current
+    if (!el) return
+    const labelWidth = getLabelColWidth()
+    const viewportTrackWidthPx = Math.max(0, el.clientWidth - labelWidth)
+    if (
+      shouldFollowNowWindow(windowStartMs, windowHours, nowMs, userPanned, {
+        scrollLeftPx: el.scrollLeft,
+        viewportTrackWidthPx,
+        pxPerHour,
+      })
+    ) {
+      onFollowNowWindow(nowMs)
+    }
+  }, [nowMs, windowStartMs, windowHours, userPanned, modalOpen, pxPerHour, getLabelColWidth, onFollowNowWindow])
+
+  // モーダル閉鎖時に横位置を保ち、キーボード予約後は作成した帯（または次の空きマス）へフォーカスを移す。
+  useEffect(() => {
+    const wasOpen = prevModalOpenRef.current
+    prevModalOpenRef.current = modalOpen
+    if (!wasOpen && modalOpen) {
+      if (savedScrollLeftRef.current === null && scrollRef.current) {
+        savedScrollLeftRef.current = scrollRef.current.scrollLeft
+      }
+      return
+    }
+    if (wasOpen && !modalOpen) {
+      const savedLeft = savedScrollLeftRef.current
+      savedScrollLeftRef.current = null
+      const el = scrollRef.current
+      if (el && savedLeft !== null && Math.abs(el.scrollLeft - savedLeft) > 1) {
+        applyProgrammaticScroll(savedLeft)
+      }
+
+      const booked = focusAfterBooking
+      const triggerInfo = lastTriggerRef.current
+      lastTriggerRef.current = null
+
+      if (booked) {
+        onConsumeFocusAfterBooking()
+        if (el && booked.reservationId) {
+          const bandBtn = el.querySelector<HTMLButtonElement>(
+            `button[data-reservation-id="${CSS.escape(booked.reservationId)}"]`,
+          )
+          if (bandBtn && bandBtn.isConnected) {
+            bandBtn.focus({ preventScroll: true })
+            return
+          }
+        }
+        focusFallbackInRow(booked.deviceId, triggerInfo?.colIdx ?? null)
+        return
+      }
+
+      const triggerEl = triggerInfo?.el
+      if (
+        triggerEl &&
+        triggerEl.isConnected &&
+        !(triggerEl instanceof HTMLButtonElement && triggerEl.disabled)
+      ) {
+        triggerEl.focus({ preventScroll: true })
+      } else if (triggerInfo?.deviceId) {
+        focusFallbackInRow(triggerInfo.deviceId, triggerInfo.colIdx)
+      }
+    }
+  }, [
+    modalOpen,
+    focusAfterBooking,
+    onConsumeFocusAfterBooking,
+    applyProgrammaticScroll,
+    focusFallbackInRow,
+  ])
+
   const handleScroll = () => {
     const el = scrollRef.current
     if (!el) return
     setScrollLeft(el.scrollLeft)
-    if (!programmaticScrollRef.current) {
-      onUserPan()
+    if (programmaticScrollRef.current) {
+      return
     }
+    if (
+      expectedScrollLeftRef.current !== null &&
+      Math.abs(el.scrollLeft - expectedScrollLeftRef.current) <= 2
+    ) {
+      expectedScrollLeftRef.current = null
+      return
+    }
+    expectedScrollLeftRef.current = null
+    onUserPan()
   }
+
+  const ensureSlotVisible = useCallback(
+    (btn: HTMLButtonElement) => {
+      const scroller = scrollRef.current
+      if (!scroller) return
+      const labelWidth = getLabelColWidth()
+      const sRect = scroller.getBoundingClientRect()
+      const bRect = btn.getBoundingClientRect()
+      const visLeft = sRect.left + labelWidth
+      const visRight = sRect.right
+      if (bRect.left < visLeft) {
+        scroller.scrollLeft = Math.max(0, scroller.scrollLeft - (visLeft - bRect.left))
+      } else if (bRect.right > visRight) {
+        scroller.scrollLeft = scroller.scrollLeft + (bRect.right - visRight)
+      }
+    },
+    [getLabelColWidth],
+  )
 
   const handleTrackPointerDown = (e: PointerEvent<HTMLDivElement>, view: DeviceView) => {
     // タッチ操作では横スクロールを優先する。ドラッグ範囲選択はマウス操作のみ行う。
@@ -206,6 +414,7 @@ export function TimelineBoard({
       e.currentTarget.releasePointerCapture(e.pointerId)
     }
     setDrag(null)
+    captureBeforeOpen(null, { deviceId: view.device.id })
     if (cur.anchorSlotMs === cur.currentSlotMs) {
       const [startMs, endMs] = computeInitialBookingRange(view, cur.anchorSlotMs, nowMs)
       onPickRange(view.device.id, startMs, endMs)
@@ -244,13 +453,15 @@ export function TimelineBoard({
       setActiveCell(next)
       const btn = slotButtonRefs.current.get(`${next.row}:${next.col}`)
       if (btn) {
-        btn.focus()
+        btn.focus({ preventScroll: true })
+        ensureSlotVisible(btn)
       }
       return
     }
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault()
       if (!isSlotSelectable(view, slotMs, nowMs)) return
+      captureBeforeOpen(e.currentTarget, { deviceId: view.device.id, rowIdx, colIdx })
       const [startMs, endMs] = computeInitialBookingRange(view, slotMs, nowMs)
       onPickRange(view.device.id, startMs, endMs)
     }
@@ -269,6 +480,7 @@ export function TimelineBoard({
         type="button"
         data-band="true"
         data-kind={band.kind}
+        data-reservation-id={band.reservation?.id}
         data-open-ended={band.openEnded ? 'true' : undefined}
         data-clipped-left={band.clippedLeft ? 'true' : undefined}
         data-clipped-right={band.clippedRight ? 'true' : undefined}
@@ -278,6 +490,7 @@ export function TimelineBoard({
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => {
           e.stopPropagation()
+          captureBeforeOpen(e.currentTarget, { deviceId: view.device.id })
           if (band.kind === 'lease' && band.lease) {
             onSelectLease(view, band.lease)
           } else if (band.kind === 'reservation' && band.reservation) {
@@ -318,7 +531,7 @@ export function TimelineBoard({
       <div className="df-tl-inner" style={{ width: `calc(var(--df-label-col) + ${trackWidth}px)` }}>
         {/* 時刻目盛りヘッダー */}
         <div className="df-tl-header">
-          <div className="df-tl-corner">
+          <div ref={cornerRef} className="df-tl-corner">
             <span className="df-tl-corner-label df-mono df-tabular">
               {visibleDateLabel}
             </span>
@@ -351,6 +564,7 @@ export function TimelineBoard({
           {devices.map((view, rowIdx) => {
             const { device } = view
             const heading = formatDeviceHeading(device.name, device.hostname, suffixes)
+            const tlName = formatTimelineDeviceName(device.name, device.hostname, suffixes)
             const hasHealthIssue = device.health_status !== 'healthy'
             const hasWarn = device.needs_attention || hasHealthIssue
             const bands = buildDeviceBands(view, windowStartMs, windowHours, pxPerHour, nowMs)
@@ -381,13 +595,20 @@ export function TimelineBoard({
                 data-health-down={hasHealthIssue ? 'true' : undefined}
               >
                 <button
+                  ref={(el) => {
+                    if (el) deviceButtonRefs.current.set(device.id, el)
+                    else deviceButtonRefs.current.delete(device.id)
+                  }}
                   type="button"
                   className="df-tl-device-cell"
-                  onClick={() => onSelectDevice(view)}
+                  onClick={(e) => {
+                    captureBeforeOpen(e.currentTarget, { deviceId: device.id, rowIdx })
+                    onSelectDevice(view)
+                  }}
                   aria-label={`${heading.title} を管理`}
                 >
-                  <span className={`df-tl-device-name${heading.subtitle ? ' df-tl-device-name-sans' : ' df-mono'}`}>
-                    {heading.title}
+                  <span className={`df-tl-device-name${tlName.isHostname ? ' df-mono' : ' df-tl-device-name-sans'}`}>
+                    {tlName.text}
                   </span>
                   {statusNotes.length > 0 ? (
                     <span className="df-tl-device-statuses">
@@ -465,6 +686,7 @@ export function TimelineBoard({
                             if (e.detail !== 0 && !compact && !window.matchMedia('(pointer: coarse)').matches) {
                               return
                             }
+                            captureBeforeOpen(e.currentTarget, { deviceId: view.device.id, rowIdx, colIdx })
                             const currentView = deviceById.get(view.device.id) ?? view
                             const [startMs, endMs] = computeInitialBookingRange(currentView, slotMs, nowMs)
                             onPickRange(view.device.id, startMs, endMs)
@@ -506,7 +728,14 @@ export function TimelineBoard({
 
           {/* 台の追加行 */}
           <div className="df-tl-add-row">
-            <button type="button" className="df-tl-add-btn" onClick={onAddDevice}>
+            <button
+              type="button"
+              className="df-tl-add-btn"
+              onClick={(e) => {
+                captureBeforeOpen(e.currentTarget)
+                onAddDevice()
+              }}
+            >
               <Plus size={16} aria-hidden="true" />
               <span>台を追加</span>
             </button>

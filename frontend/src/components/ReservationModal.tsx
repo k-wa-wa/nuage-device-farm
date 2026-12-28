@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Alert, Button, Modal, Segmented, SelectField, Stack, TextField } from '@nuage/ui'
 import { formatApiError } from '../api'
-import { findOverlappingLease } from '../timeline'
+import { classifyLeaseOverlap, formatShortDateTime } from '../timeline'
 import type { CreateReservationInput, DeviceView } from '../types'
 import { formatDeviceOptionLabel, resolveReservationModalTarget } from '../utils'
 
@@ -148,16 +148,18 @@ export function ReservationModal({
     [devices, deviceId],
   )
 
-  const overlappingLease = useMemo(() => {
+  const leaseOverlap = useMemo(() => {
     const startMs = new Date(startsAt).getTime()
     if (!Number.isFinite(startMs)) return null
+    const nowMs = Date.now()
     if (mode === 'until_released') {
-      return findOverlappingLease(selectedView, startMs, null)
+      return classifyLeaseOverlap(selectedView, startMs, null, nowMs)
     }
     const endMs = new Date(endsAt).getTime()
     if (!Number.isFinite(endMs) || endMs <= startMs) return null
-    return findOverlappingLease(selectedView, startMs, endMs)
+    return classifyLeaseOverlap(selectedView, startMs, endMs, nowMs)
   }, [selectedView, startsAt, endsAt, mode])
+  const isImmediatePreempt = leaseOverlap?.kind === 'immediate'
 
   return (
     <Modal
@@ -171,11 +173,11 @@ export function ReservationModal({
             キャンセル
           </Button>
           <Button
-            variant={overlappingLease ? 'danger' : 'primary'}
+            variant={isImmediatePreempt ? 'danger' : 'primary'}
             onClick={() => void handleSave()}
             loading={saving}
           >
-            {overlappingLease ? '切断して予約する' : '予約する'}
+            {isImmediatePreempt ? '切断して予約する' : '予約する'}
           </Button>
         </>
       }
@@ -183,12 +185,24 @@ export function ReservationModal({
       <Stack gap="md">
         {error && <Alert tone="warn">{error}</Alert>}
 
-        {overlappingLease && (
+        {leaseOverlap && leaseOverlap.kind === 'immediate' && (
           <Alert tone="warn">
             <span className="df-confirm-text">
-              使用中の貸出（<strong>{overlappingLease.app}</strong> /{' '}
-              <span className="df-mono">{overlappingLease.branch}</span>
+              使用中の貸出（<strong>{leaseOverlap.lease.app}</strong> /{' '}
+              <span className="df-mono">{leaseOverlap.lease.branch}</span>
               ）と重なっています。予約すると貸出が切断され、要確認になります。
+            </span>
+          </Alert>
+        )}
+
+        {leaseOverlap && leaseOverlap.kind === 'shorten' && (
+          <Alert tone="neutral">
+            <span className="df-confirm-text">
+              使用中の貸出（<strong>{leaseOverlap.lease.app}</strong> /{' '}
+              <span className="df-mono">{leaseOverlap.lease.branch}</span>
+              ）は、この予約の開始（
+              <span className="df-mono df-tabular">{formatShortDateTime(startsAt)}</span>
+              ）までになります。
             </span>
           </Alert>
         )}
