@@ -73,31 +73,68 @@
   flex-shrink: 0;
 }
 
-.df-now-btn {
+.df-now-btn,
+.df-date-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 44px;
   height: 32px;
-  padding: 0 var(--space-3);
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--card);
   color: var(--fg);
   font-size: var(--text-sm);
   font-weight: 500;
+  white-space: nowrap;
   transition:
     background-color var(--duration-press) var(--ease-snappy),
     border-color var(--duration-press) var(--ease-snappy),
     transform var(--duration-press) var(--ease-snappy);
 }
 
-.df-now-btn:active {
+.df-now-btn {
+  min-width: 44px;
+  padding: 0 var(--space-3);
+}
+
+.df-date-btn {
+  position: relative;
+  gap: var(--space-1);
+  padding: 0 var(--space-2);
+  cursor: pointer;
+}
+
+.df-date-btn-icon {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.df-date-btn-label {
+  color: var(--fg);
+}
+
+.df-date-btn-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.df-date-btn:has(.df-date-btn-input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.df-now-btn:active,
+.df-date-btn:active {
   transform: scale(var(--scale-button-active));
 }
 
 @media (hover: hover) {
-  .df-now-btn:hover {
+  .df-now-btn:hover,
+  .df-date-btn:hover {
     background: var(--muted-subtle);
     border-color: var(--muted);
   }
@@ -183,55 +220,8 @@
   z-index: 6;
   width: var(--df-label-col);
   flex-shrink: 0;
-  display: flex;
-  align-items: flex-end;
-  padding: 0 var(--space-2) var(--space-1) calc(var(--space-3) + var(--safe-left));
   border-right: 1px solid var(--line);
   background: var(--bg);
-}
-
-.df-tl-date-picker {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  min-height: 32px;
-  padding: 0 var(--space-2);
-  border-radius: var(--radius-sm);
-  color: var(--fg);
-  cursor: pointer;
-  transition: background-color var(--duration-press) var(--ease-snappy);
-}
-
-.df-tl-date-picker:has(.df-tl-date-input:focus-visible) {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
-@media (hover: hover) {
-  .df-tl-date-picker:hover {
-    background: var(--muted-subtle);
-  }
-}
-
-.df-tl-date-label {
-  font-size: var(--text-xs);
-  font-weight: 500;
-  color: var(--fg);
-}
-
-.df-tl-date-icon {
-  color: var(--muted);
-  flex-shrink: 0;
-}
-
-.df-tl-date-input {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  opacity: 0;
-  cursor: pointer;
 }
 
 .df-tl-axis {
@@ -1052,7 +1042,7 @@
   .df-shell {
     --df-label-col: 128px;
     --df-row-height: 68px;
-    --df-axis-height: 54px;
+    --df-axis-height: 48px;
   }
 
   .df-detail-footer-stacked {
@@ -1084,10 +1074,6 @@
     font-size: var(--text-xs);
   }
 
-  .df-tl-date-picker {
-    min-height: 44px;
-  }
-
   .df-tl-device-name {
     font-size: var(--text-sm);
   }
@@ -1109,8 +1095,12 @@
     font-size: 16px;
   }
 
-  .df-now-btn {
+  .df-now-btn,
+  .df-date-btn {
     min-height: 44px;
+  }
+
+  .df-now-btn {
     min-width: 44px;
   }
 

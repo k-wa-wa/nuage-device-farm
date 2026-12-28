@@ -221,12 +221,10 @@ export function resolveTagInputError(
 export function healthErrorLabel(kind: string): string {
   switch (kind) {
     case 'dns_not_found':
-      return '名前が引けません'
     case 'relay_unavailable':
     case 'unreachable':
-      return 'デバイスに接続できません'
     case 'policy_denied':
-      return '許可範囲外です'
+      return 'デバイスに接続できません'
     default:
       return '状態未確認'
   }

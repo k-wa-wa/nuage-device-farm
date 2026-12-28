@@ -514,7 +514,7 @@ async function main() {
     })
     assert.equal(farResResp.ok, true, 'failed to create far-day reservation')
     const farDateValue = toLocalDateAndTime(farDay.getTime()).date
-    const farDayShort = `${farDay.getMonth() + 1}/${farDay.getDate()}`
+    const farDayLabel = `${farDay.getMonth() + 1}月${farDay.getDate()}日`
     // 作成した予約をすぐ反映するため再読み込みする
     await cdp.send('Page.navigate', { url: baseUrl })
     await waitForSelector(cdp, '.df-tl-scroll')
@@ -537,15 +537,18 @@ async function main() {
         const leaseAria = leaseBand?.getAttribute('aria-label') || ''
         const resAria = resBand?.getAttribute('aria-label') || ''
 
+        // 左上コーナーに日付ピッカーが無いこと
+        const cornerText = document.querySelector('.df-tl-corner')?.textContent?.trim() || ''
+
         // 上部の日付カレンダーで 10 日後へ移動
-        const dateInput = document.querySelector('.df-tl-date-input')
+        const dateInput = document.querySelector('.df-date-btn-input')
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
         setter.call(dateInput, ${JSON.stringify(farDateValue)})
         dateInput.dispatchEvent(new Event('input', { bubbles: true }))
         dateInput.dispatchEvent(new Event('change', { bubbles: true }))
         await new Promise(r => setTimeout(r, 300))
         const afterJumpText = document.body.innerText
-        const afterJumpDateLabel = document.querySelector('.df-tl-date-label')?.textContent?.trim()
+        const afterJumpDateLabel = document.querySelector('.df-date-btn-label')?.textContent?.trim()
 
         // 「今」ボタンで戻れること
         document.querySelector('.df-now-btn').click()
@@ -558,6 +561,7 @@ async function main() {
           hasOldSelectUnit: bodyText.includes('予約する台'),
           hasRelayText: bodyText.includes('中継役'),
           hasLegend: Boolean(legend),
+          cornerText,
           leaseBg,
           resBg,
           leaseBorder,
@@ -577,6 +581,7 @@ async function main() {
     assert.equal(uiChecks.hasOldSelectUnit, false, 'should not show 予約する台')
     assert.equal(uiChecks.hasRelayText, false, 'should not show 中継役 anywhere in UI')
     assert.equal(uiChecks.hasLegend, false, 'legend should be removed')
+    assert.equal(uiChecks.cornerText, '', 'top-left corner should not contain date text')
     assert.equal(uiChecks.leaseBg, uiChecks.resBg, 'lease and reservation bands should share one background color')
     assert.equal(uiChecks.leaseBorder, uiChecks.resBorder, 'lease and reservation bands should share one border color')
     assert.equal(uiChecks.leaseRightStyle, 'dashed', 'lease band should keep dashed right border')
@@ -584,15 +589,18 @@ async function main() {
     assert.ok(uiChecks.leaseAria.includes('使用中'), 'lease aria-label should include 使用中')
     assert.ok(uiChecks.resAria.includes('予約'), 'reservation aria-label should include 予約')
     assert.equal(uiChecks.afterJumpHasFarRes, true, 'far-day reservation should appear after picking date')
-    assert.equal(uiChecks.afterJumpDateLabel, farDayShort, `date label should jump to ${farDayShort}`)
+    assert.equal(uiChecks.afterJumpDateLabel, farDayLabel, `date label should jump to ${farDayLabel}`)
     assert.equal(uiChecks.nowLineVisible, true, 'clicking 今 should return to current window')
 
-    // カレンダー入力欄の min 属性、およびクリック・Enter で showPicker が呼ばれること
+    // カレンダー入力欄の min 属性、クリック・Enter で showPicker が呼ばれること、390px で横はみ出ししないこと
     const todayValue = toLocalDateAndTime(Date.now()).date
     const pickerCheck = await evalJS(
       cdp,
       `(async () => {
-        const input = document.querySelector('.df-tl-date-input')
+        const input = document.querySelector('.df-date-btn-input')
+        const dateBtn = document.querySelector('.df-date-btn')
+        const nowBtn = document.querySelector('.df-now-btn')
+        const topbar = document.querySelector('.df-topbar')
         const minAttr = input.getAttribute('min')
         let calls = 0
         const orig = input.showPicker
@@ -601,30 +609,19 @@ async function main() {
         input.focus({ preventScroll: true })
         input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
         input.showPicker = orig
-        return { minAttr, calls }
+        return {
+          minAttr,
+          calls,
+          dateBtnHeight: dateBtn.getBoundingClientRect().height,
+          nowBtnHeight: nowBtn.getBoundingClientRect().height,
+          topbarOverflow: topbar.scrollWidth > topbar.clientWidth,
+        }
       })()`,
     )
     assert.equal(pickerCheck.minAttr, todayValue, `date input min should be today (${todayValue})`)
     assert.equal(pickerCheck.calls, 2, `showPicker should be called on click and Enter, got ${pickerCheck.calls}`)
-
-    // 390px で日付にフォーカスしたときの枠の上端がヘッダー内に収まっていること
-    const focusBoxCheck = await evalJS(
-      cdp,
-      `(() => {
-        const headerRect = document.querySelector('.df-tl-header').getBoundingClientRect()
-        const pickerRect = document.querySelector('.df-tl-date-picker').getBoundingClientRect()
-        // outline: 2px + outline-offset: 1px = 3px
-        return {
-          headerTop: headerRect.top,
-          pickerTop: pickerRect.top,
-          clearanceTop: pickerRect.top - headerRect.top,
-        }
-      })()`,
-    )
-    assert.ok(
-      focusBoxCheck.clearanceTop >= 3,
-      `date picker focus outline top would be clipped: clearanceTop=${focusBoxCheck.clearanceTop}`,
-    )
+    assert.equal(pickerCheck.dateBtnHeight, pickerCheck.nowBtnHeight, 'date button height should match 今 button height')
+    assert.equal(pickerCheck.topbarOverflow, false, 'topbar should not overflow horizontally on 390px')
 
     // 1440x900 で上部の範囲表示（.df-range-label）が無いこと
     await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false })
@@ -693,7 +690,7 @@ async function main() {
       'booking 5 days ahead should shift the board window so the new band is visible',
     )
 
-    // relay_unavailable と unreachable の両方が「デバイスに接続できません」になり「中継役」が出ないこと
+    // dns_not_found / policy_denied / relay_unavailable / unreachable がすべて「デバイスに接続できません」になり「中継役」が出ないこと
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
       source: `(() => {
         const origFetch = window.fetch.bind(window)
@@ -709,6 +706,14 @@ async function main() {
             if (data.devices?.[1]) {
               data.devices[1].device.health_status = 'down'
               data.devices[1].device.health_error_kind = 'unreachable'
+            }
+            if (data.devices?.[2]) {
+              data.devices[2].device.health_status = 'down'
+              data.devices[2].device.health_error_kind = 'policy_denied'
+            }
+            if (data.devices?.[3]) {
+              data.devices[3].device.health_status = 'down'
+              data.devices[3].device.health_error_kind = 'dns_not_found'
             }
             return new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } })
           }
@@ -731,14 +736,18 @@ async function main() {
           texts,
           overflowed,
           bodyHasRelay: document.body.innerText.includes('中継役'),
+          bodyHasDns: document.body.innerText.includes('名前が引けません'),
+          bodyHasPolicy: document.body.innerText.includes('許可範囲外です'),
         }
       })()`,
     )
     assert.equal(healthCheck.bodyHasRelay, false, 'relay_unavailable must not render 中継役')
+    assert.equal(healthCheck.bodyHasDns, false, 'dns_not_found must not render 名前が引けません')
+    assert.equal(healthCheck.bodyHasPolicy, false, 'policy_denied must not render 許可範囲外です')
     assert.equal(
       healthCheck.texts.filter((t) => t === 'デバイスに接続できません').length,
-      2,
-      `both relay_unavailable and unreachable should render デバイスに接続できません, got: ${JSON.stringify(healthCheck.texts)}`,
+      4,
+      `all 4 health error kinds should render デバイスに接続できません, got: ${JSON.stringify(healthCheck.texts)}`,
     )
     assert.deepEqual(
       healthCheck.overflowed,

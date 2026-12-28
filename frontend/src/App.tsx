@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronLeft, ChevronRight, Plus, X } from 'lucide-react'
+import { Calendar, ChevronLeft, ChevronRight, Plus, X } from 'lucide-react'
 import {
   Alert,
   AppShell,
@@ -65,6 +65,12 @@ function deleteConfirmText(name: string, activeLeases: number, activeReservation
   return `${name} には進行中の${parts.join('と')}があります。削除すると通信も切断されます。`
 }
 
+function formatDateButtonLabel(dateValue: string): string {
+  const m = /^\d{4}-(\d{2})-(\d{2})$/.exec(dateValue)
+  if (!m) return dateValue
+  return `${Number(m[1])}月${Number(m[2])}日`
+}
+
 function DeviceFarmMain() {
   const toast = useToast()
   const policyRef = useRef<PolicyInfo | null>(null)
@@ -78,6 +84,9 @@ function DeviceFarmMain() {
   const [focusNowSignal, setFocusNowSignal] = useState(0)
   const [focusWindowStartSignal, setFocusWindowStartSignal] = useState(0)
   const [userPanned, setUserPanned] = useState(false)
+  const [visibleDateValue, setVisibleDateValue] = useState(() => formatDateInputValue(Date.now()))
+  const [draftDate, setDraftDate] = useState<string | null>(null)
+  const dateTypingRef = useRef(false)
   const [focusAfterBooking, setFocusAfterBooking] = useState<FocusAfterBookingTarget | null>(null)
   const [focusAfterRelease, setFocusAfterRelease] = useState<FocusAfterReleaseTarget | null>(null)
 
@@ -206,6 +215,24 @@ function DeviceFarmMain() {
     setWindowStartMs(targetWindowStartMs)
     setFocusWindowStartSignal((n) => n + 1)
   }, [])
+
+  const minDateValue = useMemo(() => formatDateInputValue(nowMs), [nowMs])
+  const visibleDateButtonLabel = useMemo(
+    () => formatDateButtonLabel(visibleDateValue),
+    [visibleDateValue],
+  )
+  const commitDateInput = useCallback(
+    (raw: string) => {
+      dateTypingRef.current = false
+      setDraftDate(null)
+      const nextStart = parseDateInputToWindowStart(raw)
+      const todayStart = parseDateInputToWindowStart(minDateValue)
+      if (nextStart === null) return
+      if (todayStart !== null && nextStart < todayStart) return
+      handleSelectDate(nextStart)
+    },
+    [minDateValue, handleSelectDate],
+  )
 
   const handleFollowNowWindow = useCallback((currentMs: number) => {
     setWindowStartMs(computeDefaultWindowStart(currentMs))
@@ -405,6 +432,69 @@ function DeviceFarmMain() {
 
         {devices.length > 0 && (
           <div className="df-time-nav" role="group" aria-label="表示時間の移動">
+            <label className="df-date-btn">
+              <Calendar size={14} className="df-date-btn-icon" aria-hidden="true" />
+              <span className="df-date-btn-label df-tabular">{visibleDateButtonLabel}</span>
+              <input
+                type="date"
+                className="df-date-btn-input"
+                aria-label="表示する日付を選択"
+                min={minDateValue}
+                value={draftDate ?? visibleDateValue}
+                onClick={(e) => {
+                  dateTypingRef.current = false
+                  try {
+                    e.currentTarget.showPicker?.()
+                  } catch {
+                    // showPicker 非対応または制限環境ではブラウザ既定動作に任せる
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (/^[0-9]$/.test(e.key)) {
+                    dateTypingRef.current = true
+                    return
+                  }
+                  if (e.key === 'Enter') {
+                    if (dateTypingRef.current && draftDate !== null) {
+                      e.preventDefault()
+                      commitDateInput(draftDate)
+                      return
+                    }
+                    try {
+                      e.currentTarget.showPicker?.()
+                    } catch {
+                      // 同上
+                    }
+                  } else if (e.key === ' ') {
+                    try {
+                      e.currentTarget.showPicker?.()
+                    } catch {
+                      // 同上
+                    }
+                  } else if (e.key === 'Escape') {
+                    dateTypingRef.current = false
+                    setDraftDate(null)
+                  }
+                }}
+                onChange={(e) => {
+                  const raw = e.target.value
+                  const yearPrefix = /^(\d{4})-/.exec(raw)
+                  if (dateTypingRef.current || (yearPrefix && Number(yearPrefix[1]) < 1900)) {
+                    dateTypingRef.current = true
+                    setDraftDate(raw)
+                    return
+                  }
+                  commitDateInput(raw)
+                }}
+                onBlur={() => {
+                  if (draftDate !== null) {
+                    commitDateInput(draftDate)
+                  } else {
+                    dateTypingRef.current = false
+                  }
+                }}
+              />
+            </label>
             <IconButton
               label="前の時間帯へ"
               icon={<ChevronLeft size={18} />}
@@ -467,7 +557,7 @@ function DeviceFarmMain() {
                 onConsumeFocusAfterBooking={handleConsumeFocusAfterBooking}
                 focusAfterRelease={focusAfterRelease}
                 onConsumeFocusAfterRelease={handleConsumeFocusAfterRelease}
-                onSelectDate={handleSelectDate}
+                onVisibleDateChange={setVisibleDateValue}
                 onFollowNowWindow={handleFollowNowWindow}
                 onUserPan={handleUserPan}
                 onSelectDevice={(view) => setDeviceDetailId(view.device.id)}

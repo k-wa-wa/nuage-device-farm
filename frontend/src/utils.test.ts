@@ -247,9 +247,11 @@ describe('formatApiError', () => {
 })
 
 describe('healthErrorLabel', () => {
-  it('relay_unavailable と unreachable をどちらも「デバイスに接続できません」にする', () => {
+  it('接続エラー種別をすべて「デバイスに接続できません」にする', () => {
     assert.equal(healthErrorLabel('relay_unavailable'), 'デバイスに接続できません')
     assert.equal(healthErrorLabel('unreachable'), 'デバイスに接続できません')
-    assert.equal(healthErrorLabel('dns_not_found'), '名前が引けません')
+    assert.equal(healthErrorLabel('dns_not_found'), 'デバイスに接続できません')
+    assert.equal(healthErrorLabel('policy_denied'), 'デバイスに接続できません')
+    assert.equal(healthErrorLabel('unknown'), '状態未確認')
   })
 })

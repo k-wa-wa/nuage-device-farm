@@ -1,22 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
-import { Calendar, Plus } from 'lucide-react'
+import { Plus } from 'lucide-react'
 import {
   buildDeviceBands,
   buildHourTicks,
   clampSlotRangeEnd,
   computeInitialBookingRange,
-  computeVisibleDateLabel,
   computeVisibleDateValue,
   findInitialTabCell,
   findNextSelectableCell,
   formatClock,
-  formatDateInputValue,
   formatShortDateTime,
   isSlotPast,
   isSlotSelectable,
   MS_PER_HOUR,
   normalizeSlotRange,
-  parseDateInputToWindowStart,
   shouldFollowNowWindow,
   SLOT_MINUTES,
   SLOT_MS,
@@ -54,7 +51,7 @@ interface TimelineBoardProps {
   onConsumeFocusAfterBooking: () => void
   focusAfterRelease: FocusAfterReleaseTarget | null
   onConsumeFocusAfterRelease: () => void
-  onSelectDate: (targetWindowStartMs: number) => void
+  onVisibleDateChange?: (dateValue: string) => void
   onFollowNowWindow: (nowMs: number) => void
   onUserPan: () => void
   onSelectDevice: (view: DeviceView) => void
@@ -99,7 +96,7 @@ export function TimelineBoard({
   onConsumeFocusAfterBooking,
   focusAfterRelease,
   onConsumeFocusAfterRelease,
-  onSelectDate,
+  onVisibleDateChange,
   onFollowNowWindow,
   onUserPan,
   onSelectDevice,
@@ -135,8 +132,6 @@ export function TimelineBoard({
 
   const [scrollLeft, setScrollLeft] = useState(0)
   const [drag, setDrag] = useState<DragState | null>(null)
-  const [draftDate, setDraftDate] = useState<string | null>(null)
-  const dateTypingRef = useRef(false)
   const dragRef = useRef<DragState | null>(null)
   dragRef.current = drag
 
@@ -178,27 +173,14 @@ export function TimelineBoard({
     })
   }, [devices, windowStartMs, slotsCount, nowMs, initialTabCell])
 
-  const visibleDateLabel = useMemo(
-    () => computeVisibleDateLabel(windowStartMs, scrollLeft, pxPerHour),
-    [windowStartMs, scrollLeft, pxPerHour],
-  )
   const visibleDateValue = useMemo(
     () => computeVisibleDateValue(windowStartMs, scrollLeft, pxPerHour),
     [windowStartMs, scrollLeft, pxPerHour],
   )
-  const minDateValue = useMemo(() => formatDateInputValue(nowMs), [nowMs])
-  const commitDateInput = useCallback(
-    (raw: string) => {
-      dateTypingRef.current = false
-      setDraftDate(null)
-      const nextStart = parseDateInputToWindowStart(raw)
-      const todayStart = parseDateInputToWindowStart(minDateValue)
-      if (nextStart === null) return
-      if (todayStart !== null && nextStart < todayStart) return
-      onSelectDate(nextStart)
-    },
-    [minDateValue, onSelectDate],
-  )
+
+  useEffect(() => {
+    onVisibleDateChange?.(visibleDateValue)
+  }, [visibleDateValue, onVisibleDateChange])
 
   const nowInWindow = nowMs >= windowStartMs && nowMs <= windowEndMs
   const nowX = nowInWindow ? timeToX(nowMs, windowStartMs, pxPerHour) : null
@@ -660,73 +642,7 @@ export function TimelineBoard({
       <div className="df-tl-inner" style={{ width: `calc(var(--df-label-col) + ${trackWidth}px)` }}>
         {/* 時刻目盛りヘッダー */}
         <div className="df-tl-header">
-          <div ref={cornerRef} className="df-tl-corner">
-            <label className="df-tl-date-picker">
-              <span className="df-tl-date-label df-mono df-tabular">
-                {visibleDateLabel}
-              </span>
-              <Calendar size={13} className="df-tl-date-icon" aria-hidden="true" />
-              <input
-                type="date"
-                className="df-tl-date-input"
-                aria-label="表示する日付を選択"
-                min={minDateValue}
-                value={draftDate ?? visibleDateValue}
-                onClick={(e) => {
-                  dateTypingRef.current = false
-                  try {
-                    e.currentTarget.showPicker?.()
-                  } catch {
-                    // showPicker 非対応または制限環境ではブラウザ既定動作に任せる
-                  }
-                }}
-                onKeyDown={(e) => {
-                  if (/^[0-9]$/.test(e.key)) {
-                    dateTypingRef.current = true
-                    return
-                  }
-                  if (e.key === 'Enter') {
-                    if (dateTypingRef.current && draftDate !== null) {
-                      e.preventDefault()
-                      commitDateInput(draftDate)
-                      return
-                    }
-                    try {
-                      e.currentTarget.showPicker?.()
-                    } catch {
-                      // 同上
-                    }
-                  } else if (e.key === ' ') {
-                    try {
-                      e.currentTarget.showPicker?.()
-                    } catch {
-                      // 同上
-                    }
-                  } else if (e.key === 'Escape') {
-                    dateTypingRef.current = false
-                    setDraftDate(null)
-                  }
-                }}
-                onChange={(e) => {
-                  const raw = e.target.value
-                  const yearPrefix = /^(\d{4})-/.exec(raw)
-                  if (dateTypingRef.current || (yearPrefix && Number(yearPrefix[1]) < 1900)) {
-                    dateTypingRef.current = true
-                    setDraftDate(raw)
-                    return
-                  }
-                  commitDateInput(raw)
-                }}
-                onBlur={() => {
-                  if (draftDate !== null) {
-                    commitDateInput(draftDate)
-                  } else {
-                    dateTypingRef.current = false
-                  }
-                }}
-              />
-            </label>
-          </div>
+          <div ref={cornerRef} className="df-tl-corner" aria-hidden="true" />
           <div className="df-tl-axis" style={{ width: `${trackWidth}px` }}>
             {ticks.map((t) => (
               <div
