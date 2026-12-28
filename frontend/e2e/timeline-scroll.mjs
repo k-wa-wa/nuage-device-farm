@@ -818,10 +818,7 @@ async function main() {
       `duration between start and end should be preserved after date shift: expected ${shiftEndAndJumpCheck.beforeDiffMs}ms, got ${shiftEndAndJumpCheck.afterDiffMs}ms (endDate=${shiftEndAndJumpCheck.endDateAfterShift})`,
     )
 
-    // 予約画面の開始日を実際のキー入力で翌年の先頭桁 -> 残りの桁と打ち、終了日が消えず期間が保たれること
-    const nextYear = String(new Date().getFullYear() + 1)
-    const nextYearFirst = nextYear[0]
-    const nextYearRest = nextYear.slice(1)
+    // 予約画面の開始日を実際のキー入力で直前の年+1の先頭桁 -> 残りの桁と打ち、終了日が消えず期間が保たれること
     const resBeforeTyping = await evalJS(
       cdp,
       `(() => {
@@ -830,13 +827,18 @@ async function main() {
         const eD = document.querySelector('#res-end-date')
         const eT = document.querySelector('#res-end-time')
         return {
+          startDate: sD.value,
           endDate: eD.value,
           diffMs: new Date(eD.value + 'T' + eT.value).getTime() - new Date(sD.value + 'T' + sT.value).getTime(),
         }
       })()`,
     )
+    const beforeYear = Number(resBeforeTyping.startDate.slice(0, 4))
+    const targetYear = String(beforeYear + 1)
+    const targetYearFirst = targetYear[0]
+    const targetYearRest = targetYear.slice(1)
     await focusDateSegment('#res-start-date', 'year')
-    await typeDigits(nextYearFirst)
+    await typeDigits(targetYearFirst)
     const resDuringTyping = await evalJS(
       cdp,
       `document.querySelector('#res-end-date')?.value`,
@@ -844,9 +846,9 @@ async function main() {
     assert.equal(
       resDuringTyping,
       resBeforeTyping.endDate,
-      `#res-end-date must not be cleared while typing partial year '${nextYearFirst}', got '${resDuringTyping}'`,
+      `#res-end-date must not be cleared while typing partial year '${targetYearFirst}', got '${resDuringTyping}'`,
     )
-    await typeDigits(nextYearRest)
+    await typeDigits(targetYearRest)
     await sleep(100)
     const resAfterTyping = await evalJS(
       cdp,
@@ -862,11 +864,16 @@ async function main() {
         }
       })()`,
     )
-    assert.ok(
-      resAfterTyping.startDate.startsWith(`${nextYear}-`),
-      `start date year should be ${nextYear}, got ${resAfterTyping.startDate}`,
+    assert.notEqual(
+      resAfterTyping.startDate.slice(0, 4),
+      resBeforeTyping.startDate.slice(0, 4),
+      `start date year should change from ${resBeforeTyping.startDate.slice(0, 4)}`,
     )
-    assert.ok(resAfterTyping.endDate.length > 0, '#res-end-date must not be empty after typing next year')
+    assert.ok(
+      resAfterTyping.startDate.startsWith(`${targetYear}-`),
+      `start date year should be ${targetYear}, got ${resAfterTyping.startDate}`,
+    )
+    assert.ok(resAfterTyping.endDate.length > 0, '#res-end-date must not be empty after typing target year')
     assert.equal(
       resAfterTyping.diffMs,
       resBeforeTyping.diffMs,
@@ -961,11 +968,36 @@ async function main() {
         setVal(document.querySelector('#res-start-date'), prevYearDate)
         await new Promise(r => setTimeout(r, 100))
         const errBeforeSubmit = [...(document.querySelectorAll('[role="dialog"] .nui-field-error'))].map(e => e.textContent?.trim()).join(' ')
-        const submitBtn = [...document.querySelectorAll('[role="dialog"] .nui-modal-footer button')].find(b => b.textContent.includes('予約する'))
-        submitBtn.click()
-        await new Promise(r => setTimeout(r, 150))
-        const dialogStillOpen = Boolean(document.querySelector('[role="dialog"]'))
-        return { errInitial, errBeforeSubmit, dialogStillOpen }
+        let postReservationCount = 0
+        const origFetch = window.fetch.bind(window)
+        window.fetch = async (input, init) => {
+          const url = typeof input === 'string' ? input : input?.url || ''
+          const method = (init?.method || 'GET').toUpperCase()
+          if (method === 'POST' && url.includes('/api/v1/reservations')) {
+            postReservationCount += 1
+          }
+          return origFetch(input, init)
+        }
+        let result
+        try {
+          const submitBtn = [...document.querySelectorAll('[role="dialog"] .nui-modal-footer button')].find(b => b.textContent.includes('予約する'))
+          submitBtn.click()
+          await new Promise(r => setTimeout(r, 500))
+          const dialogStillOpen = Boolean(document.querySelector('[role="dialog"]'))
+          const overviewRes = await origFetch('/api/v1/overview')
+          const overview = await overviewRes.json()
+          const createdCount = (overview.devices || [])
+            .flatMap(d => d.reservations || [])
+            .filter(r => r.reserved_by === 'e2e-past-until').length
+          const windowBtn = [...document.querySelectorAll('[role="dialog"] button')].find(b => b.textContent?.trim() === '時間帯')
+          windowBtn?.click()
+          await new Promise(r => setTimeout(r, 100))
+          const errAfterSwitchToWindow = [...(document.querySelectorAll('[role="dialog"] .nui-field-error'))].map(e => e.textContent?.trim()).join(' ')
+          result = { errInitial, errBeforeSubmit, dialogStillOpen, postReservationCount, createdCount, errAfterSwitchToWindow }
+        } finally {
+          window.fetch = origFetch
+        }
+        return result
       })()`,
     )
     assert.equal(
@@ -981,6 +1013,21 @@ async function main() {
       pastUntilReleasedCheck.dialogStillOpen,
       true,
       'submitting past start date in until_released mode must keep dialog open',
+    )
+    assert.equal(
+      pastUntilReleasedCheck.postReservationCount,
+      0,
+      'submitting past start date in until_released mode must not call POST /api/v1/reservations',
+    )
+    assert.equal(
+      pastUntilReleasedCheck.createdCount,
+      0,
+      'submitting past start date in until_released mode must not create a reservation',
+    )
+    assert.equal(
+      pastUntilReleasedCheck.errAfterSwitchToWindow,
+      '',
+      `past start error should clear after switching to window mode, got: ${pastUntilReleasedCheck.errAfterSwitchToWindow}`,
     )
     await closeModalWithEscape(cdp)
 

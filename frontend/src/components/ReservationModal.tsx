@@ -161,28 +161,34 @@ export function ReservationModal({
     [devices, deviceId],
   )
 
-  const pastStartError = useMemo(() => {
-    if (mode !== 'until_released') return null
+  const { pastStartError, leaseOverlap } = useMemo(() => {
     const startMs = parseValidLocalDateTimeMs(startsAt)
-    if (startMs === null) return null
-    return isStartTooFarInPast(startMs, Date.now())
-      ? '開始時刻に過去の日時は設定できません。'
-      : null
-  }, [mode, startsAt])
-  const displayedStartsAtError = startsAtError ?? pastStartError
-
-  const leaseOverlap = useMemo(() => {
-    const startMs = parseValidLocalDateTimeMs(startsAt)
-    if (startMs === null) return null
+    if (startMs === null) {
+      return { pastStartError: null, leaseOverlap: null }
+    }
     const nowMs = Date.now()
     if (mode === 'until_released') {
-      if (isStartTooFarInPast(startMs, nowMs)) return null
-      return classifyLeaseOverlap(selectedView, startMs, null, nowMs)
+      if (isStartTooFarInPast(startMs, nowMs)) {
+        return {
+          pastStartError: '開始時刻に過去の日時は設定できません。',
+          leaseOverlap: null,
+        }
+      }
+      return {
+        pastStartError: null,
+        leaseOverlap: classifyLeaseOverlap(selectedView, startMs, null, nowMs),
+      }
     }
     const endMs = parseValidLocalDateTimeMs(endsAt)
-    if (endMs === null || endMs <= startMs) return null
-    return classifyLeaseOverlap(selectedView, startMs, endMs, nowMs)
+    if (endMs === null || endMs <= startMs) {
+      return { pastStartError: null, leaseOverlap: null }
+    }
+    return {
+      pastStartError: null,
+      leaseOverlap: classifyLeaseOverlap(selectedView, startMs, endMs, nowMs),
+    }
   }, [selectedView, startsAt, endsAt, mode])
+  const displayedStartsAtError = startsAtError ?? pastStartError
   const isImmediatePreempt = leaseOverlap?.kind === 'immediate'
 
   const startParts = splitLocalDateTime(startsAt)
@@ -272,6 +278,7 @@ export function ReservationModal({
           value={mode}
           onChange={(next) => {
             setMode(next)
+            setStartsAtError(null)
             setEndsAtError(null)
           }}
           options={[
